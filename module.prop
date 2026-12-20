@@ -1,0 +1,6 @@
+id=device_cloak_ksu
+name=Device Cloak KSU
+version=v2.0.1
+versionCode=201
+author=kyvu09
+description=Hybrid KernelSU + Zygisk Next device identity spoofer (v2.0.1): zero-bootloop HyperOS/Android 16 late resetprop + per-app Zygisk android.os.Build/VERSION/HARDWARE hook, 7 flagship profiles (incl. Xiaomi 15T), Serial/Android ID/SSAID/MAC & offline WebUI.

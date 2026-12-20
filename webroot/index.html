@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Device Cloak KSU</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand-wrap">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Device Cloak <span class="badge-ksu">KSU</span></h1>
+          <p class="subtitle" id="headerSubtitle">Đang tải trạng thái thiết bị...</p>
+        </div>
+      </div>
+      <label class="switch master-switch" title="Bật / Tắt module fake thiết bị">
+        <input type="checkbox" id="masterToggle" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <!-- Pending Reboot / Demo Banner -->
+    <div id="envBanner" class="banner banner-warn hidden"></div>
+    <div id="rebootBanner" class="banner banner-info hidden">
+      <span>⚡ Thay đổi đã lưu. Khởi động lại để đồng bộ đầy đủ Build.* và SSAID.</span>
+      <button class="btn btn-sm btn-primary" id="btnBannerReboot">Reboot</button>
+    </div>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="profiles">Thiết bị</button>
+      <button class="tab" data-tab="identity">Danh tính</button>
+      <button class="tab" data-tab="custom">Tùy chỉnh</button>
+      <button class="tab" data-tab="inspect">Kiểm tra</button>
+    </nav>
+
+    <!-- Main Scroll Content -->
+    <main class="content">
+      <!-- ==================== TAB 1: PROFILES ==================== -->
+      <section id="tab-profiles" class="tab-panel active">
+        <!-- Hero Status Card -->
+        <div class="card hero-card">
+          <div class="hero-top">
+            <div>
+              <span class="pill" id="statusPill">ACTIVE</span>
+              <h2 id="heroModel">—</h2>
+              <p class="mono muted small" id="heroSub">—</p>
+            </div>
+            <div class="watchdog-pill" id="watchdogBadge" title="Anti-Bootloop Watchdog">
+              🛡️ Safe Boot
+            </div>
+          </div>
+
+          <div class="hero-meta">
+            <div class="meta-item">
+              <span class="meta-label">Fingerprint</span>
+              <span class="meta-val mono" id="heroFp">—</span>
+            </div>
+            <div class="meta-row-2">
+              <div class="meta-item">
+                <span class="meta-label">Serial đang chạy</span>
+                <span class="meta-val mono" id="heroSerial">—</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">Máy gốc (Backup)</span>
+                <span class="meta-val mono" id="heroOrig">—</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="hero-actions">
+            <button class="btn btn-gradient" id="btnFullRandomize">
+              🎲 Random Thiết Bị + ID Mới
+            </button>
+            <div class="action-row-2">
+              <button class="btn btn-secondary" id="btnApplyLive">⚡ Áp dụng ngay</button>
+              <button class="btn btn-outline" id="btnReboot">🔄 Khởi động lại</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Switch Options -->
+        <div class="inline-opt">
+          <label class="checkbox-label">
+            <input type="checkbox" id="chkRegenOnSwitch" checked />
+            <span>Tự sinh lại Serial / Hostname / MAC chuẩn hãng khi đổi cấu hình máy</span>
+          </label>
+        </div>
+
+        <h3 class="section-title">Chọn cấu hình thiết bị mục tiêu</h3>
+        <div class="profile-grid" id="profileGrid">
+          <!-- Populated dynamically by app.js -->
+        </div>
+      </section>
+
+      <!-- ==================== TAB 2: IDENTITY & LAYERS ==================== -->
+      <section id="tab-identity" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Định danh duy nhất (Unique IDs)</h3>
+            <button class="btn btn-sm btn-secondary" id="btnRandomAllIds">🎲 Random tất cả</button>
+          </div>
+
+          <div class="field-group">
+            <label for="inSerial">Hardware Serial (ro.serialno / ro.boot.serialno)</label>
+            <div class="input-row">
+              <input type="text" id="inSerial" class="mono" placeholder="R5CX4A9K2M1" />
+              <button class="btn-icon" data-gen="serial" title="Random Serial">🎲</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="inAndroidId">Android ID (Settings.Secure.android_id — 16 hex)</label>
+            <div class="input-row">
+              <input type="text" id="inAndroidId" class="mono" placeholder="a1b2c3d4e5f60708" />
+              <button class="btn-icon" data-gen="android_id" title="Random Android ID">🎲</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="inHostname">Network Hostname (net.hostname)</label>
+            <div class="input-row">
+              <input type="text" id="inHostname" class="mono" placeholder="Galaxy-S24-Ultra-4F9A" />
+              <button class="btn-icon" data-gen="hostname" title="Random Hostname">🎲</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="inWifiMac">Wi-Fi MAC (wlan0 — Unicast)</label>
+            <div class="input-row">
+              <input type="text" id="inWifiMac" class="mono" placeholder="A2:CC:2B:11:22:33" />
+              <button class="btn-icon" data-gen="mac" title="Random MAC">🎲</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="inDeviceName">Device Name</label>
+              <input type="text" id="inDeviceName" placeholder="Galaxy S24 Ultra" />
+            </div>
+            <div class="field-group">
+              <label for="inBtName">Bluetooth Name</label>
+              <input type="text" id="inBtName" placeholder="Galaxy S24 Ultra" />
+            </div>
+          </div>
+
+          <button class="btn btn-primary btn-full" id="btnSaveIdentity">💾 Lưu danh tính & Áp dụng</button>
+        </div>
+
+        <!-- Per-App SSAID Card -->
+        <div class="card">
+          <div class="card-header">
+            <h3>Per-App SSAID (Android 8–16)</h3>
+            <span class="tag" id="ssaidStatusTag">Chưa đặt lịch</span>
+          </div>
+          <p class="muted small">
+            Đổi ngẫu nhiên toàn bộ SSAID của các ứng dụng người dùng trong
+            <code>/data/system/users/0/settings_ssaid.xml</code> ở pha khởi động sớm (trước khi
+            <code>system_server</code> chạy). Tự động hỗ trợ cả XML thường lẫn định dạng nhị phân
+            <strong>ABX</strong> (Android 12+) và bảo vệ khóa <code>userkey</code>.
+          </p>
+          <p class="muted small" id="abxSupportHint"></p>
+          <div class="action-row-2 mt-10">
+            <button class="btn btn-primary" id="btnQueueSsaid">🔁 Đổi SSAID khi Reboot</button>
+            <button class="btn btn-outline" id="btnCancelSsaid">Hủy lịch</button>
+          </div>
+        </div>
+
+        <!-- Zygisk Next Native Hook Card -->
+        <div class="card">
+          <div class="card-header">
+            <h3>⚡ Zygisk Next Native Hook (Build.*)</h3>
+            <span class="tag" id="zygiskStatusTag">Đang kiểm tra</span>
+          </div>
+          <p class="muted small" style="margin:0 0 8px;">
+            Fake trực tiếp toàn bộ <code>android.os.Build.*</code> &amp; <code>Build.VERSION.*</code>
+            (Brand, Manufacturer, Model, Device, Product, Board, Hardware, Fingerprint, SoC, Serial)
+            bên trong <strong>ứng dụng người dùng</strong>, không chạm <code>system_server</code> nên
+            <strong>0% bootloop trên HyperOS / OneUI / Android 16</strong> và tự dỡ khỏi RAM (<code>dlclose</code>) ngay sau khi fake.
+          </p>
+          <div class="toggle-list">
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Bật Zygisk Native Build.* Hook</div>
+                <div class="toggle-desc">Đổi máy trong WebUI có tác dụng ngay với app mở lại (không cần reboot)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="ZYGISK_ENABLED" /><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake Build.HARDWARE (Nền tảng)</div>
+                <div class="toggle-desc">Đổi qcom → caiman / hardware theo máy giả lập an toàn trong app</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="ZYGISK_SPOOF_HW" /><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Bỏ qua Google Play Services (GMS)</div>
+                <div class="toggle-desc">Bảo vệ Play Integrity / TrickyStore / XiaomiEUInject (khuyên bật)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="ZYGISK_SKIP_GMS" /><span class="slider"></span></label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Core Spoofing Layers -->
+        <div class="card">
+          <h3>Chế độ khởi động (Chống bootloop HyperOS / Android 16)</h3>
+          <div class="field-group">
+            <label for="selBootMode">Pha áp dụng Resetprop</label>
+            <select id="selBootMode">
+              <option value="late_only">Siêu an toàn — late_only (Khuyên dùng cùng Zygisk Next, 0% bootloop)</option>
+              <option value="early_safe">An toàn 2 pha — early_safe (Dành cho máy KHÔNG cài Zygisk)</option>
+              <option value="early_full">Toàn diện sớm — early_full (Chỉ ROM AOSP / LineageOS không Zygisk)</option>
+            </select>
+          </div>
+          <p class="muted small" style="margin:0;">
+            Khi có <strong>Zygisk Next</strong>, hãy để <code>late_only</code> để máy boot ổn định tuyệt đối 100%, trong khi <code>zygisk/arm64-v8a.so</code> đảm nhận fake sạch toàn bộ <code>android.os.Build.*</code> cho app.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>Lớp ẩn danh cốt lõi (An toàn)</h3>
+          <div class="toggle-list">
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Resetprop toàn bộ phân vùng + Attestation</div>
+                <div class="toggle-desc">Fake ro.product.*, *_for_attestation, ro.build.*, fingerprint trên mọi phân vùng</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_PROPS" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Verified Boot & Retail Stealth</div>
+                <div class="toggle-desc">Ép verifiedbootstate=green, flash.locked=1, vbmeta=locked, veritymode=enforcing sau khi boot</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_STEALTH" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake SoC / Chipset Props</div>
+                <div class="toggle-desc">Đổi ro.soc.manufacturer, ro.soc.model an toàn (không chạm HAL selectors)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_SOC_PROPS" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake Android ID & Tên thiết bị</div>
+                <div class="toggle-desc">Áp dụng Settings.Secure.android_id, device_name, bluetooth_name sau khi boot</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_SETTINGS_ID" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake /proc/cpuinfo (Hardware & Serial)</div>
+                <div class="toggle-desc">Đổi Hardware/Serial qua tmpfs đã kiểm chứng SELinux, giữ nguyên CPU Features thật</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_CPUINFO" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake /sys/devices/soc0/*</div>
+                <div class="toggle-desc">Che machine, family, serial_number trên sysfs soc0 (chỉ mount khi SELinux hợp lệ)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_SOC0" /><span class="slider"></span></label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Network & Carrier -->
+        <div class="card">
+          <h3>Mạng & Nhà mạng (Tùy chọn)</h3>
+          <div class="toggle-list">
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake Wi-Fi MAC (wlan0)</div>
+                <div class="toggle-desc">Đổi MAC giao diện wlan0 theo OUI hãng máy mới (tùy driver Wi-Fi hỗ trợ)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_MAC" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake Nhà mạng / SIM / Múi giờ</div>
+                <div class="toggle-desc">Đổi gsm.sim.operator.*, gsm.operator.* và persist.sys.timezone</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_CARRIER" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div id="carrierFields" class="carrier-box mt-10">
+            <div class="preset-chips">
+              <button class="chip" data-carrier="T-Mobile|310260|us|America/New_York">🇺🇸 T-Mobile</button>
+              <button class="chip" data-carrier="Vodafone UK|23415|gb|Europe/London">🇬🇧 Vodafone</button>
+              <button class="chip" data-carrier="NTT DOCOMO|44010|jp|Asia/Tokyo">🇯🇵 Docomo</button>
+              <button class="chip" data-carrier="Telekom.de|26201|de|Europe/Berlin">🇩🇪 Telekom</button>
+              <button class="chip" data-carrier="Viettel|45204|vn|Asia/Ho_Chi_Minh">🇻🇳 Viettel</button>
+            </div>
+            <div class="grid-2 mt-10">
+              <div class="field-group">
+                <label for="inCarrierAlpha">Tên nhà mạng</label>
+                <input type="text" id="inCarrierAlpha" />
+              </div>
+              <div class="field-group">
+                <label for="inCarrierNum">MCC+MNC</label>
+                <input type="text" id="inCarrierNum" class="mono" />
+              </div>
+              <div class="field-group">
+                <label for="inCarrierIso">ISO Quốc gia</label>
+                <input type="text" id="inCarrierIso" class="mono" />
+              </div>
+              <div class="field-group">
+                <label for="inCarrierTz">Timezone</label>
+                <input type="text" id="inCarrierTz" class="mono" />
+              </div>
+            </div>
+            <button class="btn btn-sm btn-secondary" id="btnSaveCarrier">Lưu cấu hình nhà mạng</button>
+          </div>
+        </div>
+
+        <!-- Advanced Options -->
+        <div class="card card-warn">
+          <h3>⚠️ Tùy chọn nâng cao (Cẩn trọng)</h3>
+          <div class="toggle-list">
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake ro.product.board (Late Boot)</div>
+                <div class="toggle-desc">Đổi sau khi boot xong để tránh lỗi vendor HAL (khuyên bật)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_BOARD_LATE" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Che /system/build.prop (Late Bind-Mount)</div>
+                <div class="toggle-desc">Chỉ cần trên Android 8–11. Android 12–16 đã tự khóa file này ở quyền 0600 (app không đọc được)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_BUILDPROP_CLOAK" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake ro.product.first_api_level</div>
+                <div class="toggle-desc">Mặc định TẮT để tránh xung đột KeyMint / Treble trên Android 14–16</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_FIRST_API" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Ép ro.secure=1 / ro.debuggable=0</div>
+                <div class="toggle-desc">Chỉ cần nếu dùng ROM userdebug/eng</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_SECURE_PROPS" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Fake ro.build.version.release</div>
+                <div class="toggle-desc">Chỉ đổi chuỗi phiên bản Android sau khi boot (không động SDK)</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_OS_VERSION" /><span class="slider"></span></label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Xóa prop OEM cũ (MIUI/OneUI/OPlus)</div>
+                <div class="toggle-desc">Chỉ nên bật trên ROM AOSP/LineageOS! Tắt trên HyperOS/MIUI/OneUI để tránh crash SystemUI</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="SPOOF_OEM_CLEAN" /><span class="slider"></span></label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: CUSTOM PROFILE ==================== -->
+      <section id="tab-custom" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Tạo / Chỉnh sửa thiết bị Custom</h3>
+          </div>
+          <div class="field-group">
+            <label for="cloneSelect">Nạp nhanh thông số từ mẫu có sẵn</label>
+            <div class="input-row">
+              <select id="cloneSelect"></select>
+              <button class="btn btn-sm btn-secondary" id="btnClonePreset">Nạp mẫu</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field-group">
+              <label>Tên hiển thị (Label)</label>
+              <input type="text" data-custom="PROFILE_LABEL" />
+            </div>
+            <div class="field-group">
+              <label>Market Name</label>
+              <input type="text" data-custom="PROFILE_MARKETNAME" />
+            </div>
+            <div class="field-group">
+              <label>Brand</label>
+              <input type="text" data-custom="PROFILE_BRAND" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Manufacturer</label>
+              <input type="text" data-custom="PROFILE_MANUFACTURER" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Model (ro.product.model)</label>
+              <input type="text" data-custom="PROFILE_MODEL" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Device (Codename)</label>
+              <input type="text" data-custom="PROFILE_DEVICE" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Product Name</label>
+              <input type="text" data-custom="PROFILE_NAME" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Cert Model</label>
+              <input type="text" data-custom="PROFILE_CERT" class="mono" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label>Build Fingerprint (ro.build.fingerprint)</label>
+            <input type="text" data-custom="PROFILE_FINGERPRINT" class="mono" />
+          </div>
+
+          <div class="field-group">
+            <label>Build Description</label>
+            <input type="text" data-custom="PROFILE_DESCRIPTION" class="mono" />
+          </div>
+
+          <div class="grid-2">
+            <div class="field-group">
+              <label>Build ID</label>
+              <input type="text" data-custom="PROFILE_BUILD_ID" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Display ID</label>
+              <input type="text" data-custom="PROFILE_DISPLAY_ID" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Incremental</label>
+              <input type="text" data-custom="PROFILE_INCREMENTAL" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Security Patch</label>
+              <input type="text" data-custom="PROFILE_SECURITY_PATCH" class="mono" placeholder="2024-11-05" />
+            </div>
+            <div class="field-group">
+              <label>Android Release</label>
+              <input type="text" data-custom="PROFILE_RELEASE" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>First API Level</label>
+              <input type="text" data-custom="PROFILE_FIRST_API" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>SoC Manufacturer</label>
+              <input type="text" data-custom="PROFILE_SOC_MANUFACTURER" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>SoC Model</label>
+              <input type="text" data-custom="PROFILE_SOC_MODEL" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Board</label>
+              <input type="text" data-custom="PROFILE_BOARD" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>Hardware (Build.HARDWARE)</label>
+              <input type="text" data-custom="PROFILE_HARDWARE" class="mono" placeholder="caiman / qcom" />
+            </div>
+            <div class="field-group">
+              <label>Bootloader</label>
+              <input type="text" data-custom="PROFILE_BOOTLOADER" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>CPUInfo Hardware</label>
+              <input type="text" data-custom="PROFILE_CPU_HARDWARE" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>SoC0 Machine</label>
+              <input type="text" data-custom="PROFILE_SOC0_MACHINE" class="mono" />
+            </div>
+            <div class="field-group">
+              <label>MAC OUI (3 byte unicast)</label>
+              <input type="text" data-custom="PROFILE_MAC_OUI" class="mono" placeholder="DA:A1:19" />
+            </div>
+            <div class="field-group">
+              <label>Hostname Prefix</label>
+              <input type="text" data-custom="PROFILE_HOSTNAME_PREFIX" class="mono" />
+            </div>
+          </div>
+
+          <div class="action-row-2 mt-10">
+            <button class="btn btn-primary" id="btnSaveCustom">💾 Lưu Custom</button>
+            <button class="btn btn-gradient" id="btnSaveAndActivateCustom">🚀 Lưu & Kích hoạt</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: INSPECTOR & LOGS ==================== -->
+      <section id="tab-inspect" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Trạng thái thực tế (Live System Check)</h3>
+            <button class="btn btn-sm btn-secondary" id="btnRefreshLive">↻ Làm mới</button>
+          </div>
+          <div class="kv-table" id="liveTable">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Nhật ký hoạt động (cloak.log)</h3>
+            <div class="row-gap">
+              <button class="btn btn-sm btn-outline" id="btnLoadLogs">Tải log</button>
+              <button class="btn btn-sm btn-outline" id="btnClearLogs">Xóa</button>
+            </div>
+          </div>
+          <pre class="log-box mono" id="logBox">Nhấn "Tải log" để xem nhật ký...</pre>
+        </div>
+
+        <div class="card card-danger">
+          <h3>Khôi phục thiết bị gốc</h3>
+          <p class="muted small">
+            Tắt toàn bộ spoofing, gỡ bind-mount runtime, khôi phục Android ID,
+            Device Name, Bluetooth Name và <code>settings_ssaid.xml</code> từ bản sao lưu ban đầu.
+          </p>
+          <button class="btn btn-danger btn-full mt-10" id="btnRestoreOriginal">
+            ⚠️ Khôi phục toàn bộ thông số gốc
+          </button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Confirm Modal -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div class="modal">
+      <h3 id="modalTitle">Xác nhận</h3>
+      <p id="modalBody" class="muted small"></p>
+      <div class="action-row-2 mt-10">
+        <button class="btn btn-outline" id="modalCancel">Hủy</button>
+        <button class="btn btn-primary" id="modalOk">Đồng ý</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

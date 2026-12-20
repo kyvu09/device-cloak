@@ -1,0 +1,1748 @@
+#!/system/bin/sh
+# ============================================================================
+# Device Cloak KSU v1.1.0 - Unified Core Engine (cloakctl)
+# 100% POSIX sh compatible (BusyBox ash / Android mksh / sh)
+# Safe 2-stage boot architecture + self-healing anti-bootloop watchdog
+# ============================================================================
+
+# Resolve MODDIR reliably regardless of invocation path
+if [ -z "$MODDIR" ]; then
+  _SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)"
+  case "$_SCRIPT_DIR" in
+    */bin) MODDIR="${_SCRIPT_DIR%/bin}" ;;
+    *)     MODDIR="/data/adb/modules/device_cloak_ksu" ;;
+  esac
+fi
+
+CONFIG_DIR="/data/adb/device_cloak"
+BACKUP_DIR="$CONFIG_DIR/backup"
+RUNTIME_DIR="$CONFIG_DIR/runtime"
+RT_TMPFS="/dev/.cloak_rt"
+CONFIG_FILE="$CONFIG_DIR/config.conf"
+IDENTITY_FILE="$CONFIG_DIR/identity.conf"
+CUSTOM_FILE="$CONFIG_DIR/custom.conf"
+BOOT_FAIL_FILE="$CONFIG_DIR/boot_fail_count"
+SSAID_PENDING_FILE="$CONFIG_DIR/rotate_ssaid.pending"
+LOG_FILE="$CONFIG_DIR/cloak.log"
+PROFILES_DIR="$MODDIR/profiles"
+SSAID_SYS_FILE="/data/system/users/0/settings_ssaid.xml"
+
+PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/system/xbin:/vendor/bin:$PATH"
+export PATH
+
+# ----------------------------------------------------------------------------
+# Logging & Utility Helpers
+# ----------------------------------------------------------------------------
+log_msg() {
+  mkdir -p "$CONFIG_DIR" 2>/dev/null
+  _ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '0000-00-00 00:00:00')"
+  printf '[%s] %s\n' "$_ts" "$1" >> "$LOG_FILE" 2>/dev/null
+  if [ -f "$LOG_FILE" ]; then
+    _lines="$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)"
+    if [ "$_lines" -gt 500 ] 2>/dev/null; then
+      tail -n 300 "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null && [ -s "$LOG_FILE.tmp" ] && mv -f "$LOG_FILE.tmp" "$LOG_FILE" 2>/dev/null
+    fi
+  fi
+}
+
+find_resetprop() {
+  for _p in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop /sbin/resetprop /system/bin/resetprop; do
+    if [ -x "$_p" ]; then
+      echo "$_p"
+      return 0
+    fi
+  done
+  command -v resetprop 2>/dev/null && return 0
+  return 1
+}
+
+RESETPROP="$(find_resetprop 2>/dev/null)"
+
+sanitize_val() {
+  printf '%s' "$1" | tr -d '\r\n`$' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+set_kv_file() {
+  _file="$1"
+  _key="$2"
+  _val="$(sanitize_val "$3")"
+  mkdir -p "${_file%/*}" 2>/dev/null
+  [ -f "$_file" ] || : > "$_file"
+  awk -v k="$_key" -v v="$_val" '
+    BEGIN { found = 0 }
+    index($0, k "=") == 1 {
+      print k "=" v
+      found = 1
+      next
+    }
+    { print }
+    END {
+      if (!found) print k "=" v
+    }
+  ' "$_file" > "${_file}.tmp" && [ -s "${_file}.tmp" ] && mv -f "${_file}.tmp" "$_file"
+}
+
+get_kv_from_file() {
+  _file="$1"
+  _key="$2"
+  [ -f "$_file" ] || return 1
+  awk -v k="$_key" '
+    index($0, k "=") == 1 {
+      val = substr($0, length(k) + 2)
+      sub(/\r$/, "", val)
+      print val
+      exit
+    }
+  ' "$_file"
+}
+
+# ----------------------------------------------------------------------------
+# Random Generators (Cryptographically Backed by /dev/urandom, Bounded Loops)
+# ----------------------------------------------------------------------------
+rand_hex() {
+  _len="${1:-16}"
+  dd if=/dev/urandom bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | cut -c1-"$_len"
+}
+
+rand_alnum_upper() {
+  _len="${1:-8}"
+  _out=""
+  _tries=0
+  while [ "${#_out}" -lt "$_len" ] && [ "$_tries" -lt 16 ]; do
+    _chunk="$(dd if=/dev/urandom bs=256 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Z0-9')"
+    _out="${_out}${_chunk}"
+    _tries=$(( _tries + 1 ))
+  done
+  if [ "${#_out}" -lt "$_len" ]; then
+    _out="${_out}$(rand_hex "$_len" | tr 'a-f' 'A-F')"
+  fi
+  printf '%s' "$_out" | cut -c1-"$_len"
+}
+
+rand_digits() {
+  _len="${1:-8}"
+  _out=""
+  _tries=0
+  while [ "${#_out}" -lt "$_len" ] && [ "$_tries" -lt 16 ]; do
+    _chunk="$(dd if=/dev/urandom bs=256 count=1 2>/dev/null | LC_ALL=C tr -dc '0-9')"
+    _out="${_out}${_chunk}"
+    _tries=$(( _tries + 1 ))
+  done
+  if [ "${#_out}" -lt "$_len" ]; then
+    _out="${_out}01234567890123456789"
+  fi
+  printf '%s' "$_out" | cut -c1-"$_len"
+}
+
+rand_pick_char() {
+  _chars="$1"
+  _count="${#_chars}"
+  _num="$(dd if=/dev/urandom bs=2 count=1 2>/dev/null | od -An -tu2 | tr -d ' \t\r\n')"
+  [ -n "$_num" ] || _num=0
+  _idx=$(( (_num % _count) + 1 ))
+  printf '%s' "$_chars" | cut -c"$_idx"
+}
+
+gen_serial_for_style() {
+  _style="$1"
+  case "$_style" in
+    samsung)
+      _mid="$(rand_pick_char 'WXY')"
+      printf 'R5C%s%s%s' "$_mid" "$(rand_digits 1)" "$(rand_alnum_upper 6)"
+      ;;
+    google)
+      printf '4%s1FDKD00%s' "$(rand_digits 3)" "$(rand_alnum_upper 3)"
+      ;;
+    asus)
+      printf 'S4AI%s' "$(rand_digits 11)"
+      ;;
+    sony)
+      printf 'QV77%s' "$(rand_alnum_upper 6)"
+      ;;
+    hex8|*)
+      rand_hex 8
+      ;;
+  esac
+}
+
+gen_mac_for_oui() {
+  _oui="${1:-A2:CC:2B}"
+  _h="$(rand_hex 6 | tr 'a-f' 'A-F')"
+  _b4="$(printf '%s' "$_h" | cut -c1-2)"
+  _b5="$(printf '%s' "$_h" | cut -c3-4)"
+  _b6="$(printf '%s' "$_h" | cut -c5-6)"
+  printf '%s:%s:%s:%s' "$_oui" "$_b4" "$_b5" "$_b6"
+}
+
+gen_hostname_for_prefix() {
+  _prefix="${1:-Android}"
+  _suf="$(rand_hex 4 | tr 'a-f' 'A-F')"
+  printf '%s-%s' "$_prefix" "$_suf"
+}
+
+# ----------------------------------------------------------------------------
+# Safe Config & Profile Loaders (Zero eval!)
+# ----------------------------------------------------------------------------
+load_config() {
+  CONFIG_VERSION=3
+  SPOOF_ENABLED=1
+  PROFILE="s24_ultra"
+  BOOT_MODE="late_only"
+  ZYGISK_ENABLED=1
+  ZYGISK_SPOOF_HW=1
+  ZYGISK_SKIP_GMS=1
+  SPOOF_PROPS=1
+  SPOOF_BUILDPROP_CLOAK=0
+  SPOOF_STEALTH=1
+  SPOOF_SOC_PROPS=1
+  SPOOF_BOARD_LATE=1
+  SPOOF_SETTINGS_ID=1
+  SPOOF_CPUINFO=1
+  SPOOF_SOC0=1
+  SPOOF_MAC=0
+  SPOOF_CARRIER=0
+  CARRIER_ALPHA="T-Mobile"
+  CARRIER_NUMERIC="310260"
+  CARRIER_ISO="us"
+  CARRIER_TIMEZONE="America/New_York"
+  SPOOF_FIRST_API=0
+  SPOOF_OS_VERSION=0
+  SPOOF_OEM_CLEAN=0
+  SPOOF_SECURE_PROPS=0
+
+  [ -f "$CONFIG_FILE" ] || return 0
+  while IFS='=' read -r _k _v; do
+    [ -z "$_k" ] && continue
+    case "$_k" in
+      \#*) continue ;;
+    esac
+    _v="$(printf '%s' "$_v" | tr -d '\r')"
+    case "$_k" in
+      CONFIG_VERSION)        CONFIG_VERSION="$_v" ;;
+      SPOOF_ENABLED)         SPOOF_ENABLED="$_v" ;;
+      PROFILE)               PROFILE="$_v" ;;
+      BOOT_MODE)             BOOT_MODE="$_v" ;;
+      ZYGISK_ENABLED)        ZYGISK_ENABLED="$_v" ;;
+      ZYGISK_SPOOF_HW)       ZYGISK_SPOOF_HW="$_v" ;;
+      ZYGISK_SKIP_GMS)       ZYGISK_SKIP_GMS="$_v" ;;
+      SPOOF_PROPS)           SPOOF_PROPS="$_v" ;;
+      SPOOF_BUILDPROP_CLOAK) SPOOF_BUILDPROP_CLOAK="$_v" ;;
+      SPOOF_STEALTH)         SPOOF_STEALTH="$_v" ;;
+      SPOOF_SOC_PROPS)       SPOOF_SOC_PROPS="$_v" ;;
+      SPOOF_BOARD_LATE)      SPOOF_BOARD_LATE="$_v" ;;
+      SPOOF_SETTINGS_ID)     SPOOF_SETTINGS_ID="$_v" ;;
+      SPOOF_CPUINFO)         SPOOF_CPUINFO="$_v" ;;
+      SPOOF_SOC0)            SPOOF_SOC0="$_v" ;;
+      SPOOF_MAC)             SPOOF_MAC="$_v" ;;
+      SPOOF_CARRIER)         SPOOF_CARRIER="$_v" ;;
+      CARRIER_ALPHA)         CARRIER_ALPHA="$_v" ;;
+      CARRIER_NUMERIC)       CARRIER_NUMERIC="$_v" ;;
+      CARRIER_ISO)           CARRIER_ISO="$_v" ;;
+      CARRIER_TIMEZONE)      CARRIER_TIMEZONE="$_v" ;;
+      SPOOF_FIRST_API)       SPOOF_FIRST_API="$_v" ;;
+      SPOOF_OS_VERSION)      SPOOF_OS_VERSION="$_v" ;;
+      SPOOF_OEM_CLEAN)       SPOOF_OEM_CLEAN="$_v" ;;
+      SPOOF_SECURE_PROPS)    SPOOF_SECURE_PROPS="$_v" ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+
+load_identity() {
+  SERIAL=""
+  ANDROID_ID=""
+  HOSTNAME=""
+  WIFI_MAC=""
+  DEVICE_NAME=""
+  BLUETOOTH_NAME=""
+
+  [ -f "$IDENTITY_FILE" ] || return 0
+  while IFS='=' read -r _k _v; do
+    [ -z "$_k" ] && continue
+    case "$_k" in
+      \#*) continue ;;
+    esac
+    _v="$(printf '%s' "$_v" | tr -d '\r')"
+    case "$_k" in
+      SERIAL)         SERIAL="$_v" ;;
+      ANDROID_ID)     ANDROID_ID="$_v" ;;
+      HOSTNAME)       HOSTNAME="$_v" ;;
+      WIFI_MAC)       WIFI_MAC="$_v" ;;
+      DEVICE_NAME)    DEVICE_NAME="$_v" ;;
+      BLUETOOTH_NAME) BLUETOOTH_NAME="$_v" ;;
+    esac
+  done < "$IDENTITY_FILE"
+}
+
+resolve_profile_file() {
+  _pid="$1"
+  if [ "$_pid" = "custom" ]; then
+    if [ -f "$CUSTOM_FILE" ]; then
+      echo "$CUSTOM_FILE"
+      return 0
+    fi
+    if [ -f "$PROFILES_DIR/custom.conf" ]; then
+      echo "$PROFILES_DIR/custom.conf"
+      return 0
+    fi
+  fi
+  if [ -f "$PROFILES_DIR/${_pid}.conf" ]; then
+    echo "$PROFILES_DIR/${_pid}.conf"
+    return 0
+  fi
+  echo "$PROFILES_DIR/s24_ultra.conf"
+}
+
+load_profile() {
+  _pid="${1:-$PROFILE}"
+  _pfile="$(resolve_profile_file "$_pid")"
+
+  PROFILE_ID=""
+  PROFILE_LABEL=""
+  PROFILE_TAG=""
+  PROFILE_BRAND=""
+  PROFILE_MANUFACTURER=""
+  PROFILE_MODEL=""
+  PROFILE_DEVICE=""
+  PROFILE_NAME=""
+  PROFILE_MARKETNAME=""
+  PROFILE_CERT=""
+  PROFILE_FINGERPRINT=""
+  PROFILE_BUILD_ID=""
+  PROFILE_DISPLAY_ID=""
+  PROFILE_DESCRIPTION=""
+  PROFILE_INCREMENTAL=""
+  PROFILE_RELEASE=""
+  PROFILE_SDK=""
+  PROFILE_SECURITY_PATCH=""
+  PROFILE_FIRST_API=""
+  PROFILE_BUILD_DATE=""
+  PROFILE_BUILD_DATE_UTC=""
+  PROFILE_BUILD_USER=""
+  PROFILE_BUILD_HOST=""
+  PROFILE_BUILD_FLAVOR=""
+  PROFILE_BOOTLOADER=""
+  PROFILE_SOC_MANUFACTURER=""
+  PROFILE_SOC_MODEL=""
+  PROFILE_BOARD=""
+  PROFILE_HARDWARE=""
+  PROFILE_CPU_HARDWARE=""
+  PROFILE_SOC0_MACHINE=""
+  PROFILE_SOC0_FAMILY=""
+  PROFILE_SERIAL_STYLE="hex8"
+  PROFILE_MAC_OUI="A2:CC:2B"
+  PROFILE_HOSTNAME_PREFIX="Android"
+
+  [ -f "$_pfile" ] || return 1
+  while IFS='=' read -r _k _v; do
+    [ -z "$_k" ] && continue
+    case "$_k" in
+      \#*) continue ;;
+    esac
+    _v="$(printf '%s' "$_v" | tr -d '\r')"
+    case "$_k" in
+      PROFILE_ID)               PROFILE_ID="$_v" ;;
+      PROFILE_LABEL)            PROFILE_LABEL="$_v" ;;
+      PROFILE_TAG)              PROFILE_TAG="$_v" ;;
+      PROFILE_BRAND)            PROFILE_BRAND="$_v" ;;
+      PROFILE_MANUFACTURER)     PROFILE_MANUFACTURER="$_v" ;;
+      PROFILE_MODEL)            PROFILE_MODEL="$_v" ;;
+      PROFILE_DEVICE)           PROFILE_DEVICE="$_v" ;;
+      PROFILE_NAME)             PROFILE_NAME="$_v" ;;
+      PROFILE_MARKETNAME)       PROFILE_MARKETNAME="$_v" ;;
+      PROFILE_CERT)             PROFILE_CERT="$_v" ;;
+      PROFILE_FINGERPRINT)      PROFILE_FINGERPRINT="$_v" ;;
+      PROFILE_BUILD_ID)         PROFILE_BUILD_ID="$_v" ;;
+      PROFILE_DISPLAY_ID)       PROFILE_DISPLAY_ID="$_v" ;;
+      PROFILE_DESCRIPTION)      PROFILE_DESCRIPTION="$_v" ;;
+      PROFILE_INCREMENTAL)      PROFILE_INCREMENTAL="$_v" ;;
+      PROFILE_RELEASE)          PROFILE_RELEASE="$_v" ;;
+      PROFILE_SDK)              PROFILE_SDK="$_v" ;;
+      PROFILE_SECURITY_PATCH)   PROFILE_SECURITY_PATCH="$_v" ;;
+      PROFILE_FIRST_API)        PROFILE_FIRST_API="$_v" ;;
+      PROFILE_BUILD_DATE)       PROFILE_BUILD_DATE="$_v" ;;
+      PROFILE_BUILD_DATE_UTC)   PROFILE_BUILD_DATE_UTC="$_v" ;;
+      PROFILE_BUILD_USER)       PROFILE_BUILD_USER="$_v" ;;
+      PROFILE_BUILD_HOST)       PROFILE_BUILD_HOST="$_v" ;;
+      PROFILE_BUILD_FLAVOR)     PROFILE_BUILD_FLAVOR="$_v" ;;
+      PROFILE_BOOTLOADER)       PROFILE_BOOTLOADER="$_v" ;;
+      PROFILE_SOC_MANUFACTURER) PROFILE_SOC_MANUFACTURER="$_v" ;;
+      PROFILE_SOC_MODEL)        PROFILE_SOC_MODEL="$_v" ;;
+      PROFILE_BOARD)            PROFILE_BOARD="$_v" ;;
+      PROFILE_HARDWARE)         PROFILE_HARDWARE="$_v" ;;
+      PROFILE_CPU_HARDWARE)     PROFILE_CPU_HARDWARE="$_v" ;;
+      PROFILE_SOC0_MACHINE)     PROFILE_SOC0_MACHINE="$_v" ;;
+      PROFILE_SOC0_FAMILY)      PROFILE_SOC0_FAMILY="$_v" ;;
+      PROFILE_SERIAL_STYLE)     PROFILE_SERIAL_STYLE="$_v" ;;
+      PROFILE_MAC_OUI)          PROFILE_MAC_OUI="$_v" ;;
+      PROFILE_HOSTNAME_PREFIX)  PROFILE_HOSTNAME_PREFIX="$_v" ;;
+    esac
+  done < "$_pfile"
+  return 0
+}
+
+# ----------------------------------------------------------------------------
+# Backup & Initialization (Includes v1.0.0 -> v1.1.0 Migration)
+# ----------------------------------------------------------------------------
+cmd_backup_original() {
+  mkdir -p "$BACKUP_DIR" "$RUNTIME_DIR" 2>/dev/null
+  chmod 0700 "$CONFIG_DIR" 2>/dev/null
+
+  if [ ! -f "$BACKUP_DIR/orig_props.conf" ]; then
+    {
+      printf 'ORIG_BRAND=%s\n' "$(getprop ro.product.brand)"
+      printf 'ORIG_MANUFACTURER=%s\n' "$(getprop ro.product.manufacturer)"
+      printf 'ORIG_MODEL=%s\n' "$(getprop ro.product.model)"
+      printf 'ORIG_DEVICE=%s\n' "$(getprop ro.product.device)"
+      printf 'ORIG_FINGERPRINT=%s\n' "$(getprop ro.build.fingerprint)"
+      printf 'ORIG_SERIAL=%s\n' "$(getprop ro.serialno)"
+      printf 'ORIG_SOC=%s\n' "$(getprop ro.soc.model)"
+      printf 'ORIG_SDK=%s\n' "$(getprop ro.build.version.sdk)"
+      printf 'ORIG_RELEASE=%s\n' "$(getprop ro.build.version.release)"
+    } > "$BACKUP_DIR/orig_props.conf"
+  fi
+
+  if [ ! -f "$BACKUP_DIR/orig_android_id" ]; then
+    _aid="$(settings get secure android_id 2>/dev/null | tr -d '\r\n')"
+    [ -n "$_aid" ] && [ "$_aid" != "null" ] && printf '%s\n' "$_aid" > "$BACKUP_DIR/orig_android_id"
+  fi
+  if [ ! -f "$BACKUP_DIR/orig_device_name" ]; then
+    _dn="$(settings get global device_name 2>/dev/null | tr -d '\r\n')"
+    [ -n "$_dn" ] && [ "$_dn" != "null" ] && printf '%s\n' "$_dn" > "$BACKUP_DIR/orig_device_name"
+  fi
+  if [ ! -f "$BACKUP_DIR/orig_bluetooth_name" ]; then
+    _bt="$(settings get secure bluetooth_name 2>/dev/null | tr -d '\r\n')"
+    [ -n "$_bt" ] && [ "$_bt" != "null" ] && printf '%s\n' "$_bt" > "$BACKUP_DIR/orig_bluetooth_name"
+  fi
+  if [ ! -f "$BACKUP_DIR/settings_ssaid.xml.orig" ] && [ -f "$SSAID_SYS_FILE" ]; then
+    cp -f "$SSAID_SYS_FILE" "$BACKUP_DIR/settings_ssaid.xml.orig" 2>/dev/null
+    chmod 0600 "$BACKUP_DIR/settings_ssaid.xml.orig" 2>/dev/null
+  fi
+  log_msg "Original device identity backup verified."
+}
+
+cmd_init_config() {
+  mkdir -p "$CONFIG_DIR" "$BACKUP_DIR" "$RUNTIME_DIR" 2>/dev/null
+
+  if [ ! -f "$CONFIG_FILE" ]; then
+    cat << 'EOF' > "$CONFIG_FILE"
+CONFIG_VERSION=3
+SPOOF_ENABLED=1
+PROFILE=s24_ultra
+BOOT_MODE=late_only
+ZYGISK_ENABLED=1
+ZYGISK_SPOOF_HW=1
+ZYGISK_SKIP_GMS=1
+SPOOF_PROPS=1
+SPOOF_BUILDPROP_CLOAK=0
+SPOOF_STEALTH=1
+SPOOF_SOC_PROPS=1
+SPOOF_BOARD_LATE=1
+SPOOF_SETTINGS_ID=1
+SPOOF_CPUINFO=1
+SPOOF_SOC0=1
+SPOOF_MAC=0
+SPOOF_CARRIER=0
+CARRIER_ALPHA=T-Mobile
+CARRIER_NUMERIC=310260
+CARRIER_ISO=us
+CARRIER_TIMEZONE=America/New_York
+SPOOF_FIRST_API=0
+SPOOF_OS_VERSION=0
+SPOOF_OEM_CLEAN=0
+SPOOF_SECURE_PROPS=0
+EOF
+  else
+    _ver="$(get_kv_from_file "$CONFIG_FILE" CONFIG_VERSION 2>/dev/null)"
+    if [ -z "$_ver" ] || [ "$_ver" -lt 3 ] 2>/dev/null; then
+      set_kv_file "$CONFIG_FILE" "CONFIG_VERSION" "3"
+      set_kv_file "$CONFIG_FILE" "BOOT_MODE" "late_only"
+      set_kv_file "$CONFIG_FILE" "ZYGISK_ENABLED" "1"
+      set_kv_file "$CONFIG_FILE" "ZYGISK_SPOOF_HW" "1"
+      set_kv_file "$CONFIG_FILE" "ZYGISK_SKIP_GMS" "1"
+      set_kv_file "$CONFIG_FILE" "SPOOF_BUILDPROP_CLOAK" "0"
+      set_kv_file "$CONFIG_FILE" "SPOOF_FIRST_API" "0"
+      set_kv_file "$CONFIG_FILE" "SPOOF_SECURE_PROPS" "0"
+      set_kv_file "$CONFIG_FILE" "SPOOF_ENABLED" "1"
+      rm -rf "$MODDIR/system" 2>/dev/null
+      log_msg "Migrated config -> v2.0.0 (late_only + Zygisk Next native Build.* hook)."
+    fi
+  fi
+
+  if [ ! -f "$CUSTOM_FILE" ] && [ -f "$PROFILES_DIR/custom.conf" ]; then
+    cp -f "$PROFILES_DIR/custom.conf" "$CUSTOM_FILE" 2>/dev/null
+  fi
+
+  load_config
+  load_profile "$PROFILE"
+
+  if [ ! -f "$IDENTITY_FILE" ]; then
+    _ser="$(gen_serial_for_style "$PROFILE_SERIAL_STYLE")"
+    _aid="$(rand_hex 16)"
+    _host="$(gen_hostname_for_prefix "$PROFILE_HOSTNAME_PREFIX")"
+    _mac="$(gen_mac_for_oui "$PROFILE_MAC_OUI")"
+    cat << EOF > "$IDENTITY_FILE"
+SERIAL=$_ser
+ANDROID_ID=$_aid
+HOSTNAME=$_host
+WIFI_MAC=$_mac
+DEVICE_NAME=$PROFILE_MARKETNAME
+BLUETOOTH_NAME=$PROFILE_MARKETNAME
+EOF
+  fi
+  chmod 0600 "$CONFIG_FILE" "$IDENTITY_FILE" "$CUSTOM_FILE" 2>/dev/null
+  log_msg "Configuration ready (v1.1.0, profile=$PROFILE, boot_mode=$BOOT_MODE)."
+}
+
+# ----------------------------------------------------------------------------
+# Resetprop Helpers & 2-Stage Property Cloaking
+# ----------------------------------------------------------------------------
+rset() {
+  [ -n "$RESETPROP" ] || return 1
+  [ -n "$2" ] || return 0
+  "$RESETPROP" -n "$1" "$2" >/dev/null 2>&1 || "$RESETPROP" "$1" "$2" >/dev/null 2>&1
+}
+
+rset_if_exists() {
+  [ -n "$RESETPROP" ] || return 1
+  [ -n "$2" ] || return 0
+  _cur="$(getprop "$1" 2>/dev/null)"
+  [ -n "$_cur" ] && { "$RESETPROP" -n "$1" "$2" >/dev/null 2>&1 || "$RESETPROP" "$1" "$2" >/dev/null 2>&1; }
+}
+
+rdel_if_exists() {
+  [ -n "$RESETPROP" ] || return 1
+  _cur="$(getprop "$1" 2>/dev/null)"
+  [ -n "$_cur" ] && { "$RESETPROP" -n -d "$1" >/dev/null 2>&1 || "$RESETPROP" -d "$1" >/dev/null 2>&1; }
+}
+
+apply_early_props() {
+  # Stage 1 (post-fs-data.sh, BEFORE Zygote):
+  # Strictly avoids OEM/HAL/KeyMint boot-breaking properties (NO ro.product.device,
+  # NO ro.product.mod_device, NO ro.product.vendor.*, NO ro.product.odm.*,
+  # NO ro.product.first_api_level, NO ro.boot.*, NO security_patch, NO OverlayFS).
+  if [ -z "$RESETPROP" ]; then
+    log_msg "ERROR: resetprop binary not found in early boot!"
+    return 1
+  fi
+  [ "$SPOOF_PROPS" = "1" ] || return 0
+
+  case "$BOOT_MODE" in
+    late_only)
+      log_msg "Early boot: BOOT_MODE=late_only -> skipping early resetprop (100% safe)."
+      return 0
+      ;;
+    early_safe|early_full)
+      # Core Zygote android.os.Build identity props (safe across HyperOS/OneUI/ColorOS/AOSP)
+      rset ro.product.brand         "$PROFILE_BRAND"
+      rset ro.product.manufacturer  "$PROFILE_MANUFACTURER"
+      rset ro.product.model         "$PROFILE_MODEL"
+      rset ro.product.marketname    "$PROFILE_MARKETNAME"
+      rset ro.build.fingerprint     "$PROFILE_FINGERPRINT"
+      rset ro.build.id              "$PROFILE_BUILD_ID"
+      rset ro.build.display.id      "$PROFILE_DISPLAY_ID"
+      rset ro.build.description     "$PROFILE_DESCRIPTION"
+      rset ro.build.user            "$PROFILE_BUILD_USER"
+      rset ro.build.host            "$PROFILE_BUILD_HOST"
+      rset ro.build.version.incremental "$PROFILE_INCREMENTAL"
+
+      [ -n "$SERIAL" ] && rset ro.serialno "$SERIAL"
+
+      if [ "$SPOOF_SOC_PROPS" = "1" ]; then
+        rset ro.soc.manufacturer "$PROFILE_SOC_MANUFACTURER"
+        rset ro.soc.model        "$PROFILE_SOC_MODEL"
+      fi
+
+      # Additional early props ONLY in early_full (intended for pure AOSP/LineageOS)
+      if [ "$BOOT_MODE" = "early_full" ]; then
+        rset ro.product.device        "$PROFILE_DEVICE"
+        rset ro.product.name          "$PROFILE_NAME"
+        rset ro.build.product         "$PROFILE_DEVICE"
+        rset ro.build.flavor          "$PROFILE_BUILD_FLAVOR"
+        rset ro.product.system.brand        "$PROFILE_BRAND"
+        rset ro.product.system.manufacturer "$PROFILE_MANUFACTURER"
+        rset ro.product.system.model        "$PROFILE_MODEL"
+        rset ro.product.system.device       "$PROFILE_DEVICE"
+        rset ro.product.system.name         "$PROFILE_NAME"
+        rset ro.system.build.fingerprint    "$PROFILE_FINGERPRINT"
+      fi
+      ;;
+  esac
+}
+
+apply_late_props() {
+  # Stage 2 (service.sh, AFTER sys.boot_completed=1):
+  # system_server, HyperOS/OEM frameworks, KeyMint, and Vendor HALs are already up.
+  # Now safe to spoof ALL remaining partitions, attestation props, verified boot, etc.
+  if [ -z "$RESETPROP" ]; then
+    log_msg "ERROR: resetprop binary not found in late boot!"
+    return 1
+  fi
+
+  if [ "$SPOOF_PROPS" = "1" ]; then
+    # 1. All core & partition product namespaces
+    for _ns in \
+      ro.product \
+      ro.product.system \
+      ro.product.system_ext \
+      ro.product.vendor \
+      ro.product.product \
+      ro.product.odm \
+      ro.product.bootimage
+    do
+      rset "${_ns}.brand"        "$PROFILE_BRAND"
+      rset "${_ns}.manufacturer" "$PROFILE_MANUFACTURER"
+      rset "${_ns}.model"        "$PROFILE_MODEL"
+      rset "${_ns}.name"         "$PROFILE_NAME"
+      rset "${_ns}.device"       "$PROFILE_DEVICE"
+      rset_if_exists "${_ns}.marketname" "$PROFILE_MARKETNAME"
+      rset_if_exists "${_ns}.cert"       "$PROFILE_CERT"
+      rset_if_exists "${_ns}.mod_device" "$PROFILE_NAME"
+    done
+
+    # DLKM partitions (only if present)
+    for _ns in ro.product.vendor_dlkm ro.product.system_dlkm ro.product.odm_dlkm; do
+      rset_if_exists "${_ns}.brand"        "$PROFILE_BRAND"
+      rset_if_exists "${_ns}.manufacturer" "$PROFILE_MANUFACTURER"
+      rset_if_exists "${_ns}.model"        "$PROFILE_MODEL"
+      rset_if_exists "${_ns}.name"         "$PROFILE_NAME"
+      rset_if_exists "${_ns}.device"       "$PROFILE_DEVICE"
+      rset_if_exists "${_ns}.marketname"   "$PROFILE_MARKETNAME"
+      rset_if_exists "${_ns}.cert"         "$PROFILE_CERT"
+    done
+
+    # Android 13-16 *_for_attestation & SKU/OEM leak properties (only if present)
+    rset_if_exists ro.product.brand_for_attestation        "$PROFILE_BRAND"
+    rset_if_exists ro.product.manufacturer_for_attestation "$PROFILE_MANUFACTURER"
+    rset_if_exists ro.product.model_for_attestation        "$PROFILE_MODEL"
+    rset_if_exists ro.product.device_for_attestation       "$PROFILE_DEVICE"
+    rset_if_exists ro.product.name_for_attestation         "$PROFILE_NAME"
+    rset_if_exists ro.boot.hardware.sku                    "$PROFILE_DEVICE"
+    rset_if_exists ro.boot.product.hardware.sku            "$PROFILE_DEVICE"
+    rset_if_exists ro.fota.oem                             "$PROFILE_MANUFACTURER"
+    rset_if_exists vendor.usb.product_string               "$PROFILE_MARKETNAME"
+    rdel_if_exists ro.build.version.base_os
+
+    # Cosmetic marketing names
+    rset ro.product.marketname "$PROFILE_MARKETNAME"
+    rset ro.config.marketing_name "$PROFILE_MARKETNAME"
+    rset_if_exists ro.vendor.oplus.market.name "$PROFILE_MARKETNAME"
+    rset_if_exists ro.oppo.market.name "$PROFILE_MARKETNAME"
+    rset_if_exists ro.vivo.market.name "$PROFILE_MARKETNAME"
+    rset_if_exists ro.build.market.name "$PROFILE_MARKETNAME"
+    rset_if_exists ro.product.odm.marketname "$PROFILE_MARKETNAME"
+    rset_if_exists ro.product.vendor.marketname "$PROFILE_MARKETNAME"
+
+    # 2. Fingerprints across every partition
+    for _fp in \
+      ro.build.fingerprint \
+      ro.system.build.fingerprint \
+      ro.system_ext.build.fingerprint \
+      ro.vendor.build.fingerprint \
+      ro.product.build.fingerprint \
+      ro.odm.build.fingerprint \
+      ro.bootimage.build.fingerprint
+    do
+      rset "$_fp" "$PROFILE_FINGERPRINT"
+    done
+    for _fp in ro.vendor_dlkm.build.fingerprint ro.system_dlkm.build.fingerprint ro.odm_dlkm.build.fingerprint; do
+      rset_if_exists "$_fp" "$PROFILE_FINGERPRINT"
+    done
+
+    # 3. Build metadata across partitions
+    for _bp in ro.build ro.system.build ro.system_ext.build ro.vendor.build ro.product.build ro.odm.build ro.bootimage.build; do
+      rset "${_bp}.id"                  "$PROFILE_BUILD_ID"
+      rset "${_bp}.tags"                "release-keys"
+      rset "${_bp}.type"                "user"
+      rset "${_bp}.version.incremental" "$PROFILE_INCREMENTAL"
+      rset "${_bp}.date"                "$PROFILE_BUILD_DATE"
+      rset "${_bp}.date.utc"            "$PROFILE_BUILD_DATE_UTC"
+    done
+
+    rset ro.build.display.id            "$PROFILE_DISPLAY_ID"
+    rset ro.build.description           "$PROFILE_DESCRIPTION"
+    rset ro.build.product               "$PROFILE_DEVICE"
+    rset ro.build.flavor                "$PROFILE_BUILD_FLAVOR"
+    rset ro.build.user                  "$PROFILE_BUILD_USER"
+    rset ro.build.host                  "$PROFILE_BUILD_HOST"
+    rset ro.build.version.security_patch "$PROFILE_SECURITY_PATCH"
+    rset_if_exists ro.vendor.build.security_patch "$PROFILE_SECURITY_PATCH"
+
+    if [ "$SPOOF_FIRST_API" = "1" ] && [ -n "$PROFILE_FIRST_API" ]; then
+      rset_if_exists ro.product.first_api_level "$PROFILE_FIRST_API"
+    fi
+
+    if [ -n "$PROFILE_BOOTLOADER" ] && [ "$PROFILE_BOOTLOADER" != "unknown" ]; then
+      rset ro.bootloader      "$PROFILE_BOOTLOADER"
+      rset ro.boot.bootloader "$PROFILE_BOOTLOADER"
+    fi
+
+    # 4. Serial properties
+    if [ -n "$SERIAL" ]; then
+      rset ro.serialno            "$SERIAL"
+      rset ro.boot.serialno       "$SERIAL"
+      rset_if_exists ril.serialnumber    "$SERIAL"
+      rset_if_exists sys.serialnumber    "$SERIAL"
+      rset_if_exists ro.vendor.serialno  "$SERIAL"
+      rset_if_exists ro.ril.oem.sno      "$SERIAL"
+      rset_if_exists ro.vendor.boot.serialno "$SERIAL"
+    fi
+
+    # 5. Hostname & Device Name props
+    [ -n "$HOSTNAME" ]    && rset net.hostname "$HOSTNAME"
+    [ -n "$DEVICE_NAME" ] && rset persist.sys.device_name "$DEVICE_NAME"
+  fi
+
+  # 6. SoC cosmetic properties
+  if [ "$SPOOF_SOC_PROPS" = "1" ]; then
+    rset ro.soc.manufacturer "$PROFILE_SOC_MANUFACTURER"
+    rset ro.soc.model        "$PROFILE_SOC_MODEL"
+    rset_if_exists ro.hardware.chipname "$PROFILE_SOC_MODEL"
+  fi
+
+  # 7. ro.product.board (safe after boot)
+  if [ "$SPOOF_BOARD_LATE" = "1" ] && [ -n "$PROFILE_BOARD" ]; then
+    rset ro.product.board "$PROFILE_BOARD"
+  fi
+
+  # 8. Verified Boot & Retail Stealth Properties (applied safely after boot!)
+  if [ "$SPOOF_STEALTH" = "1" ]; then
+    rset ro.boot.verifiedbootstate  "green"
+    rset ro.boot.flash.locked       "1"
+    rset ro.boot.vbmeta.device_state "locked"
+    rset ro.boot.veritymode         "enforcing"
+    rset ro.boot.warranty_bit       "0"
+    rset ro.warranty_bit            "0"
+    rset sys.oem_unlock_allowed     "0"
+    rset_if_exists ro.vendor.boot.warranty_bit "0"
+    rset_if_exists ro.boot.oem_unlock_support  "0"
+  fi
+
+  # Optional secure/debuggable props (OFF by default to avoid breaking userdebug/ADB)
+  if [ "$SPOOF_SECURE_PROPS" = "1" ]; then
+    rset ro.secure     "1"
+    rset ro.debuggable "0"
+    rset ro.adb.secure "1"
+  fi
+
+  # 9. Advanced: OS Release (never changes ro.build.version.sdk)
+  if [ "$SPOOF_OS_VERSION" = "1" ] && [ -n "$PROFILE_RELEASE" ]; then
+    rset ro.build.version.release "$PROFILE_RELEASE"
+    rset ro.build.version.release_or_codename "$PROFILE_RELEASE"
+  fi
+
+  # 10. Advanced: OEM Leak Sanitization (OFF by default - AOSP/Lineage only!)
+  if [ "$SPOOF_OEM_CLEAN" = "1" ]; then
+    _brand_lc="$(printf '%s' "$PROFILE_BRAND" | tr 'A-Z' 'a-z')"
+    if [ "$_brand_lc" != "xiaomi" ] && [ "$_brand_lc" != "redmi" ] && [ "$_brand_lc" != "poco" ]; then
+      for _op in ro.miui.ui.version.name ro.miui.ui.version.code ro.miui.region ro.miui.cust_variant; do
+        rdel_if_exists "$_op"
+      done
+    fi
+    if [ "$_brand_lc" != "samsung" ]; then
+      for _op in ro.build.version.oneui ro.csc.country_code ro.csc.sales_code; do
+        rdel_if_exists "$_op"
+      done
+    fi
+    if [ "$_brand_lc" != "oneplus" ] && [ "$_brand_lc" != "oppo" ] && [ "$_brand_lc" != "realme" ]; then
+      for _op in ro.build.version.oplusrom ro.oplus.market.name ro.rom.different.version; do
+        rdel_if_exists "$_op"
+      done
+    fi
+  fi
+
+  # 11. Optional Carrier / SIM / Timezone spoofing
+  if [ "$SPOOF_CARRIER" = "1" ]; then
+    [ -n "$CARRIER_ALPHA" ] && {
+      rset gsm.sim.operator.alpha "$CARRIER_ALPHA"
+      rset gsm.operator.alpha     "$CARRIER_ALPHA"
+    }
+    [ -n "$CARRIER_NUMERIC" ] && {
+      rset gsm.sim.operator.numeric "$CARRIER_NUMERIC"
+      rset gsm.operator.numeric     "$CARRIER_NUMERIC"
+    }
+    [ -n "$CARRIER_ISO" ] && {
+      rset gsm.sim.operator.iso-country "$CARRIER_ISO"
+      rset gsm.operator.iso-country     "$CARRIER_ISO"
+    }
+    [ -n "$CARRIER_TIMEZONE" ] && {
+      rset persist.sys.timezone "$CARRIER_TIMEZONE"
+    }
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# Safe Late-Boot Runtime Bind-Mount for /system/build.prop (Optional, Verified SELinux)
+# NEVER uses $MODDIR/system OverlayFS (which breaks /system/vendor symlink!)
+# ----------------------------------------------------------------------------
+patch_single_buildprop() {
+  _src="$1"
+  _dst="$2"
+  [ -f "$_src" ] || return 1
+  mkdir -p "${_dst%/*}" 2>/dev/null
+
+  awk \
+    -v brand="$PROFILE_BRAND" \
+    -v manuf="$PROFILE_MANUFACTURER" \
+    -v model="$PROFILE_MODEL" \
+    -v device="$PROFILE_DEVICE" \
+    -v name="$PROFILE_NAME" \
+    -v market="$PROFILE_MARKETNAME" \
+    -v cert="$PROFILE_CERT" \
+    -v fp="$PROFILE_FINGERPRINT" \
+    -v bid="$PROFILE_BUILD_ID" \
+    -v did="$PROFILE_DISPLAY_ID" \
+    -v desc="$PROFILE_DESCRIPTION" \
+    -v inc="$PROFILE_INCREMENTAL" \
+    -v patch="$PROFILE_SECURITY_PATCH" \
+    -v bdate="$PROFILE_BUILD_DATE" \
+    -v butc="$PROFILE_BUILD_DATE_UTC" \
+    -v buser="$PROFILE_BUILD_USER" \
+    -v bhost="$PROFILE_BUILD_HOST" \
+    -v bflav="$PROFILE_BUILD_FLAVOR" \
+    -v socm="$PROFILE_SOC_MANUFACTURER" \
+    -v soc="$PROFILE_SOC_MODEL" \
+    -v sp_soc="$SPOOF_SOC_PROPS" \
+    '
+    BEGIN { FS="="; OFS="=" }
+    /^#/ || /^[[:space:]]*$/ || index($0, "=") == 0 {
+      print $0
+      next
+    }
+    {
+      k = $1
+      sub(/\r$/, "", k)
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm|bootimage))?\.brand$/)        { print k "=" brand; next }
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm|bootimage))?\.manufacturer$/) { print k "=" manuf; next }
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm|bootimage))?\.model$/)        { print k "=" model; next }
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm|bootimage))?\.device$/)       { print k "=" device; next }
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm|bootimage))?\.name$/)         { print k "=" name; next }
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm|bootimage))?\.marketname$/ || k == "ro.config.marketing_name") { print k "=" market; next }
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm))?\.cert$/)       { print k "=" cert; next }
+      if (k ~ /^ro\.product(\.(system|system_ext|vendor|product|odm))?\.mod_device$/) { print k "=" name; next }
+      if (k ~ /^ro\.((system|system_ext|vendor|product|odm|bootimage)\.)?build\.fingerprint$/) { print k "=" fp; next }
+      if (k ~ /^ro\.((system|system_ext|vendor|product|odm|bootimage)\.)?build\.id$/)          { print k "=" bid; next }
+      if (k == "ro.build.display.id")   { print k "=" did; next }
+      if (k == "ro.build.description")  { print k "=" desc; next }
+      if (k ~ /^ro\.((system|system_ext|vendor|product|odm|bootimage)\.)?build\.version\.incremental$/) { print k "=" inc; next }
+      if (k == "ro.build.version.security_patch" || k == "ro.vendor.build.security_patch") { print k "=" patch; next }
+      if (k ~ /^ro\.((system|system_ext|vendor|product|odm|bootimage)\.)?build\.date$/)     { print k "=" bdate; next }
+      if (k ~ /^ro\.((system|system_ext|vendor|product|odm|bootimage)\.)?build\.date\.utc$/){ print k "=" butc; next }
+      if (k == "ro.build.user")    { print k "=" buser; next }
+      if (k == "ro.build.host")    { print k "=" bhost; next }
+      if (k == "ro.build.flavor")  { print k "=" bflav; next }
+      if (k == "ro.build.product") { print k "=" device; next }
+      if (k ~ /^ro\.((system|system_ext|vendor|product|odm|bootimage)\.)?build\.tags$/) { print k "=release-keys"; next }
+      if (k ~ /^ro\.((system|system_ext|vendor|product|odm|bootimage)\.)?build\.type$/) { print k "=user"; next }
+      if (sp_soc == "1" && k == "ro.soc.manufacturer") { print k "=" socm; next }
+      if (sp_soc == "1" && k == "ro.soc.model")        { print k "=" soc; next }
+      print $0
+    }
+    ' "$_src" > "${_dst}.tmp" && [ -s "${_dst}.tmp" ] && mv -f "${_dst}.tmp" "$_dst"
+}
+
+apply_buildprop_cloak() {
+  umount /system/build.prop >/dev/null 2>&1
+  [ "$SPOOF_ENABLED" = "1" ] && [ "$SPOOF_BUILDPROP_CLOAK" = "1" ] || return 0
+  [ -r /system/build.prop ] || return 0
+
+  mkdir -p "$RT_TMPFS" 2>/dev/null
+  chmod 0755 "$RT_TMPFS" 2>/dev/null
+  _fake_bp="$RT_TMPFS/system.build.prop"
+  patch_single_buildprop /system/build.prop "$_fake_bp" || return 1
+
+  chmod --reference=/system/build.prop "$_fake_bp" 2>/dev/null || chmod 0600 "$_fake_bp" 2>/dev/null
+  chown 0:0 "$_fake_bp" 2>/dev/null
+  if chcon --reference=/system/build.prop "$_fake_bp" >/dev/null 2>&1 || chcon u:object_r:system_file:s0 "$_fake_bp" >/dev/null 2>&1; then
+    mount -o bind,ro "$_fake_bp" /system/build.prop >/dev/null 2>&1 && \
+      log_msg "Cloaked /system/build.prop via safe late bind-mount."
+  else
+    log_msg "WARN: SELinux chcon refused on $_fake_bp; skipping /system/build.prop mount."
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# Per-App SSAID Safe Rotator (Supports BOTH Plain XML & Android 12+ ABX!)
+# ----------------------------------------------------------------------------
+rotate_ssaid_xml_file() {
+  _in_xml="$1"
+  _out_xml="$2"
+  _hex_pool="$RUNTIME_DIR/ssaid_hexpool.tmp"
+
+  mkdir -p "$RUNTIME_DIR" 2>/dev/null
+  dd if=/dev/urandom bs=16384 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' > "$_hex_pool"
+  if [ ! -s "$_hex_pool" ]; then
+    rm -f "$_hex_pool"
+    return 1
+  fi
+
+  awk -v poolfile="$_hex_pool" '
+    BEGIN {
+      getline pool < poolfile
+      close(poolfile)
+      pos = 1
+      plen = length(pool)
+      rotated = 0
+    }
+    {
+      line = $0
+      if (index(line, "<setting ") > 0 && index(line, "name=\"userkey\"") == 0 && index(line, "package=\"android\"") == 0) {
+        if (match(line, /value="[0-9a-fA-F]+"/)) {
+          val = substr(line, RSTART + 7, RLENGTH - 8)
+          if (length(val) == 16 && pos + 15 <= plen) {
+            newid = substr(pool, pos, 16)
+            pos += 16
+            line = substr(line, 1, RSTART + 6) newid substr(line, RSTART + RLENGTH - 1)
+            if (match(line, /defaultValue="[0-9a-fA-F]+"/)) {
+              dval = substr(line, RSTART + 14, RLENGTH - 15)
+              if (length(dval) == 16) {
+                line = substr(line, 1, RSTART + 13) newid substr(line, RSTART + RLENGTH - 1)
+              }
+            }
+            rotated++
+          }
+        }
+      }
+      print line
+    }
+    END {
+      print rotated > (poolfile ".count")
+    }
+  ' "$_in_xml" > "$_out_xml"
+
+  _rc=$?
+  _cnt="$(cat "${_hex_pool}.count" 2>/dev/null || echo 0)"
+  rm -f "$_hex_pool" "${_hex_pool}.count"
+  if [ "$_rc" -ne 0 ] || [ ! -s "$_out_xml" ]; then
+    return 1
+  fi
+  log_msg "SSAID XML rotated $_cnt per-app entries."
+  return 0
+}
+
+rotate_ssaid_now() {
+  [ -f "$SSAID_SYS_FILE" ] || {
+    log_msg "SSAID rotation skipped: $SSAID_SYS_FILE not found."
+    return 0
+  }
+
+  mkdir -p "$BACKUP_DIR" "$RUNTIME_DIR" 2>/dev/null
+  if [ ! -f "$BACKUP_DIR/settings_ssaid.xml.orig" ]; then
+    cp -f "$SSAID_SYS_FILE" "$BACKUP_DIR/settings_ssaid.xml.orig" 2>/dev/null
+    chmod 0600 "$BACKUP_DIR/settings_ssaid.xml.orig" 2>/dev/null
+  fi
+  cp -f "$SSAID_SYS_FILE" "$RUNTIME_DIR/ssaid.pre_rotate" 2>/dev/null
+
+  _magic="$(head -c 3 "$SSAID_SYS_FILE" 2>/dev/null)"
+  _tmp_in="$RUNTIME_DIR/ssaid_in.xml"
+  _tmp_out="$RUNTIME_DIR/ssaid_out.xml"
+  _tmp_bin="$RUNTIME_DIR/ssaid_out.abx"
+  rm -f "$_tmp_in" "$_tmp_out" "$_tmp_bin"
+
+  if [ "$_magic" = "ABX" ]; then
+    if ! command -v abx2xml >/dev/null 2>&1 || ! command -v xml2abx >/dev/null 2>&1; then
+      log_msg "WARN: ABX settings_ssaid.xml detected but abx2xml/xml2abx unavailable; skipping."
+      return 1
+    fi
+    if ! abx2xml "$SSAID_SYS_FILE" "$_tmp_in" >/dev/null 2>&1 || [ ! -s "$_tmp_in" ]; then
+      log_msg "WARN: abx2xml decode failed; skipping SSAID rotation."
+      rm -f "$_tmp_in"
+      return 1
+    fi
+    if ! rotate_ssaid_xml_file "$_tmp_in" "$_tmp_out"; then
+      log_msg "WARN: SSAID XML transform failed; keeping original."
+      rm -f "$_tmp_in" "$_tmp_out"
+      return 1
+    fi
+    if ! xml2abx "$_tmp_out" "$_tmp_bin" >/dev/null 2>&1 || [ ! -s "$_tmp_bin" ]; then
+      log_msg "WARN: xml2abx encode failed; keeping original."
+      rm -f "$_tmp_in" "$_tmp_out" "$_tmp_bin"
+      return 1
+    fi
+    if ! abx2xml "$_tmp_bin" /dev/null >/dev/null 2>&1; then
+      log_msg "WARN: ABX round-trip verification failed; aborting SSAID replace."
+      rm -f "$_tmp_in" "$_tmp_out" "$_tmp_bin"
+      return 1
+    fi
+    chown system:system "$_tmp_bin" 2>/dev/null
+    chmod 0600 "$_tmp_bin" 2>/dev/null
+    chcon --reference="$SSAID_SYS_FILE" "$_tmp_bin" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$_tmp_bin" 2>/dev/null
+    mv -f "$_tmp_bin" "$SSAID_SYS_FILE"
+    rm -f "$_tmp_in" "$_tmp_out"
+    log_msg "ABX settings_ssaid.xml rotated and verified successfully."
+  else
+    if ! rotate_ssaid_xml_file "$SSAID_SYS_FILE" "$_tmp_out"; then
+      rm -f "$_tmp_out"
+      return 1
+    fi
+    chown system:system "$_tmp_out" 2>/dev/null
+    chmod 0600 "$_tmp_out" 2>/dev/null
+    chcon --reference="$SSAID_SYS_FILE" "$_tmp_out" 2>/dev/null || chcon u:object_r:system_data_file:s0 "$_tmp_out" 2>/dev/null
+    mv -f "$_tmp_out" "$SSAID_SYS_FILE"
+    log_msg "Plain XML settings_ssaid.xml rotated successfully."
+  fi
+  return 0
+}
+
+# ----------------------------------------------------------------------------
+# Hardware / Proc / Sysfs Cloaking (Uses /dev/.cloak_rt tmpfs + Verified chcon!)
+# ----------------------------------------------------------------------------
+apply_cpuinfo_cloak() {
+  umount /proc/cpuinfo >/dev/null 2>&1
+  [ "$SPOOF_ENABLED" = "1" ] && [ "$SPOOF_CPUINFO" = "1" ] || return 0
+  [ -r /proc/cpuinfo ] || return 0
+
+  mkdir -p "$RT_TMPFS" 2>/dev/null
+  chmod 0755 "$RT_TMPFS" 2>/dev/null
+  _fake_cpu="$RT_TMPFS/cpuinfo"
+  _ser_hex="$(printf '%s' "${SERIAL:-0000000000000000}" | tr 'A-Z' 'a-z')"
+
+  awk -v hw="$PROFILE_CPU_HARDWARE" -v ser="$_ser_hex" -v mod="$PROFILE_MARKETNAME" '
+    BEGIN { has_hw = 0; has_ser = 0 }
+    /^Hardware[[:space:]]*:/ { print "Hardware\t: " hw; has_hw = 1; next }
+    /^Serial[[:space:]]*:/   { print "Serial\t\t: " ser; has_ser = 1; next }
+    /^Model[[:space:]]*:/    { print "Model\t\t: " mod; next }
+    { print }
+    END {
+      if (!has_hw && hw != "")   print "Hardware\t: " hw
+      if (!has_ser && ser != "") print "Serial\t\t: " ser
+    }
+  ' /proc/cpuinfo > "$_fake_cpu"
+
+  if [ -s "$_fake_cpu" ]; then
+    chmod 0444 "$_fake_cpu" 2>/dev/null
+    chown 0:0 "$_fake_cpu" 2>/dev/null
+    # ONLY bind-mount if SELinux label succeeds so apps never lose read access!
+    if chcon --reference=/proc/cpuinfo "$_fake_cpu" >/dev/null 2>&1 || chcon u:object_r:proc_cpuinfo:s0 "$_fake_cpu" >/dev/null 2>&1; then
+      mount -o bind,ro "$_fake_cpu" /proc/cpuinfo >/dev/null 2>&1 && \
+        log_msg "Cloaked /proc/cpuinfo (Hardware=$PROFILE_CPU_HARDWARE)."
+    else
+      log_msg "WARN: SELinux chcon failed on $_fake_cpu; skipping /proc/cpuinfo bind-mount for app safety."
+    fi
+  fi
+}
+
+apply_soc0_cloak() {
+  for _f in machine family serial_number; do
+    umount "/sys/devices/soc0/$_f" >/dev/null 2>&1
+  done
+  [ "$SPOOF_ENABLED" = "1" ] && [ "$SPOOF_SOC0" = "1" ] || return 0
+  [ -d /sys/devices/soc0 ] || return 0
+
+  mkdir -p "$RT_TMPFS/soc0" 2>/dev/null
+  chmod 0755 "$RT_TMPFS" "$RT_TMPFS/soc0" 2>/dev/null
+
+  _mounted=0
+  if [ -f /sys/devices/soc0/machine ] && [ -n "$PROFILE_SOC0_MACHINE" ]; then
+    printf '%s\n' "$PROFILE_SOC0_MACHINE" > "$RT_TMPFS/soc0/machine"
+    chmod 0444 "$RT_TMPFS/soc0/machine" 2>/dev/null
+    if chcon --reference=/sys/devices/soc0/machine "$RT_TMPFS/soc0/machine" >/dev/null 2>&1; then
+      mount -o bind,ro "$RT_TMPFS/soc0/machine" /sys/devices/soc0/machine >/dev/null 2>&1 && _mounted=$(( _mounted + 1 ))
+    fi
+  fi
+  if [ -f /sys/devices/soc0/family ] && [ -n "$PROFILE_SOC0_FAMILY" ]; then
+    printf '%s\n' "$PROFILE_SOC0_FAMILY" > "$RT_TMPFS/soc0/family"
+    chmod 0444 "$RT_TMPFS/soc0/family" 2>/dev/null
+    if chcon --reference=/sys/devices/soc0/family "$RT_TMPFS/soc0/family" >/dev/null 2>&1; then
+      mount -o bind,ro "$RT_TMPFS/soc0/family" /sys/devices/soc0/family >/dev/null 2>&1 && _mounted=$(( _mounted + 1 ))
+    fi
+  fi
+  if [ -f /sys/devices/soc0/serial_number ] && [ -n "$SERIAL" ]; then
+    _soc_sn="$(printf '%s' "$SERIAL" | od -An -tu4 | tr -d ' \t\r\n' | cut -c1-10)"
+    printf '%s\n' "${_soc_sn:-1048576}" > "$RT_TMPFS/soc0/serial_number"
+    chmod 0444 "$RT_TMPFS/soc0/serial_number" 2>/dev/null
+    if chcon --reference=/sys/devices/soc0/serial_number "$RT_TMPFS/soc0/serial_number" >/dev/null 2>&1; then
+      mount -o bind,ro "$RT_TMPFS/soc0/serial_number" /sys/devices/soc0/serial_number >/dev/null 2>&1 && _mounted=$(( _mounted + 1 ))
+    fi
+  fi
+  log_msg "Cloaked $_mounted /sys/devices/soc0/* node(s)."
+}
+
+# ----------------------------------------------------------------------------
+# Settings & Network Identity Cloaking
+# ----------------------------------------------------------------------------
+apply_settings_identity() {
+  [ "$SPOOF_ENABLED" = "1" ] && [ "$SPOOF_SETTINGS_ID" = "1" ] || return 0
+  if [ -n "$ANDROID_ID" ]; then
+    settings put secure android_id "$ANDROID_ID" >/dev/null 2>&1
+  fi
+  if [ -n "$DEVICE_NAME" ]; then
+    settings put global device_name "$DEVICE_NAME" >/dev/null 2>&1
+  fi
+  if [ -n "$BLUETOOTH_NAME" ]; then
+    settings put secure bluetooth_name "$BLUETOOTH_NAME" >/dev/null 2>&1
+  fi
+  log_msg "Applied Settings identity (android_id, device_name, bluetooth_name)."
+}
+
+apply_wifi_mac() {
+  [ "$SPOOF_ENABLED" = "1" ] && [ "$SPOOF_MAC" = "1" ] || return 0
+  [ -n "$WIFI_MAC" ] || return 0
+  if [ -d /sys/class/net/wlan0 ]; then
+    ip link set wlan0 down >/dev/null 2>&1
+    if ip link set wlan0 address "$WIFI_MAC" >/dev/null 2>&1; then
+      log_msg "Spoofed wlan0 MAC -> $WIFI_MAC"
+    else
+      log_msg "WARN: Wi-Fi driver rejected wlan0 MAC change ($WIFI_MAC)."
+    fi
+    ip link set wlan0 up >/dev/null 2>&1
+  fi
+}
+
+update_module_prop_status() {
+  [ -f "$MODDIR/module.prop" ] || return 0
+  load_config
+  load_profile "$PROFILE"
+  if [ "$SPOOF_ENABLED" = "1" ]; then
+    _desc="[ACTIVE: ${PROFILE_LABEL} (${PROFILE_MODEL}) | ${BOOT_MODE}] Safe KernelSU device identity spoofer with 2-stage resetprop, Serial/Android ID/SSAID/CPUInfo & offline WebUI."
+  else
+    _desc="[PAUSED] Safe KernelSU device identity spoofer (v1.1.0). Open WebUI to activate or switch device profile."
+  fi
+  set_kv_file "$MODDIR/module.prop" "description" "$_desc"
+}
+
+# ----------------------------------------------------------------------------
+# Boot Pipelines (Self-Healing 3-Tier Watchdog!)
+# ----------------------------------------------------------------------------
+cmd_boot_early() {
+  mkdir -p "$CONFIG_DIR" "$BACKUP_DIR" "$RUNTIME_DIR" 2>/dev/null
+  # Always guarantee NO stale $MODDIR/system overlay exists to shadow /system/vendor!
+  [ -d "$MODDIR/system" ] && rm -rf "$MODDIR/system" 2>/dev/null
+
+  [ -f "$MODDIR/disable" ] && exit 0
+  [ -f "$CONFIG_FILE" ] || cmd_init_config
+
+  load_config
+  if [ "$SPOOF_ENABLED" != "1" ]; then
+    log_msg "Early boot: spoofing paused by user config."
+    exit 0
+  fi
+
+  # --- Self-Healing 3-Tier Anti-Bootloop Watchdog ---
+  _fails="$(cat "$BOOT_FAIL_FILE" 2>/dev/null | tr -dc '0-9')"
+  [ -n "$_fails" ] || _fails=0
+
+  if [ "$_fails" -ge 3 ]; then
+    touch "$MODDIR/disable"
+    echo "0" > "$BOOT_FAIL_FILE"
+    log_msg "CRITICAL SAFE MODE: 3 consecutive incomplete boots! Module auto-disabled."
+    exit 0
+  elif [ "$_fails" -ge 1 ]; then
+    # Self-heal by downgrading early boot aggressiveness instead of disabling!
+    case "$BOOT_MODE" in
+      early_full)
+        BOOT_MODE="early_safe"
+        set_kv_file "$CONFIG_FILE" "BOOT_MODE" "early_safe"
+        log_msg "WATCHDOG SELF-HEAL (fail=$_fails): Downgraded BOOT_MODE early_full -> early_safe."
+        ;;
+      early_safe)
+        BOOT_MODE="late_only"
+        set_kv_file "$CONFIG_FILE" "BOOT_MODE" "late_only"
+        log_msg "WATCHDOG SELF-HEAL (fail=$_fails): Downgraded BOOT_MODE early_safe -> late_only (0 early props)."
+        ;;
+      late_only)
+        if [ "$_fails" -ge 2 ]; then
+          touch "$MODDIR/disable"
+          echo "0" > "$BOOT_FAIL_FILE"
+          log_msg "CRITICAL SAFE MODE: late_only boot failed twice! Module auto-disabled."
+          exit 0
+        fi
+        log_msg "WATCHDOG WARN (fail=$_fails): Retrying in late_only mode."
+        ;;
+    esac
+  fi
+
+  echo "$(( _fails + 1 ))" > "$BOOT_FAIL_FILE"
+
+  load_profile "$PROFILE"
+  load_identity
+
+  # Perform pending per-app SSAID rotation BEFORE system_server caches SettingsProvider
+  if [ -f "$SSAID_PENDING_FILE" ]; then
+    log_msg "Early boot: executing pending per-app SSAID rotation..."
+    rotate_ssaid_now && rm -f "$SSAID_PENDING_FILE"
+  fi
+
+  # Apply ONLY safe early Zygote props (or none if BOOT_MODE=late_only)
+  apply_early_props
+  log_msg "Early boot done (mode=$BOOT_MODE, profile=$PROFILE, model=$PROFILE_MODEL, fails=$(( _fails + 1 )))."
+}
+
+cmd_boot_late() {
+  [ -f "$MODDIR/disable" ] && exit 0
+
+  # Wait up to 180s for Android boot completion
+  _wait=0
+  while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$_wait" -lt 180 ]; do
+    sleep 1
+    _wait=$(( _wait + 1 ))
+  done
+
+  # Boot succeeded! Clear watchdog counter immediately!
+  echo "0" > "$BOOT_FAIL_FILE"
+
+  # Wait briefly for SettingsProvider & OEM services to settle
+  sleep 3
+
+  cmd_backup_original
+
+  load_config
+  if [ "$SPOOF_ENABLED" != "1" ]; then
+    update_module_prop_status
+    log_msg "Late boot: watchdog cleared; spoofing is paused."
+    exit 0
+  fi
+
+  load_profile "$PROFILE"
+  load_identity
+
+  # Apply full multi-partition resetprop, attestation props, verified boot, IDs, cpuinfo, soc0
+  apply_late_props
+  apply_buildprop_cloak
+  apply_settings_identity
+  apply_cpuinfo_cloak
+  apply_soc0_cloak
+  apply_wifi_mac
+  update_module_prop_status
+
+  log_msg "Late boot complete: ACTIVE as $PROFILE_LABEL ($PROFILE_MODEL) | mode=$BOOT_MODE | serial=$SERIAL"
+}
+
+# ----------------------------------------------------------------------------
+# Interactive / WebUI / Action Commands
+# ----------------------------------------------------------------------------
+cmd_set_profile() {
+  _new_pid="$(sanitize_val "$1")"
+  _regen="$2"
+  [ -n "$_new_pid" ] || { echo "Missing profile id"; return 1; }
+
+  if [ "$_new_pid" != "custom" ] && [ ! -f "$PROFILES_DIR/${_new_pid}.conf" ]; then
+    echo "Unknown profile: $_new_pid"
+    return 1
+  fi
+
+  set_kv_file "$CONFIG_FILE" "PROFILE" "$_new_pid"
+  load_config
+  load_profile "$_new_pid"
+
+  if [ "$_regen" = "--regen-ids" ]; then
+    set_kv_file "$IDENTITY_FILE" "SERIAL" "$(gen_serial_for_style "$PROFILE_SERIAL_STYLE")"
+    set_kv_file "$IDENTITY_FILE" "HOSTNAME" "$(gen_hostname_for_prefix "$PROFILE_HOSTNAME_PREFIX")"
+    set_kv_file "$IDENTITY_FILE" "WIFI_MAC" "$(gen_mac_for_oui "$PROFILE_MAC_OUI")"
+    set_kv_file "$IDENTITY_FILE" "DEVICE_NAME" "$PROFILE_MARKETNAME"
+    set_kv_file "$IDENTITY_FILE" "BLUETOOTH_NAME" "$PROFILE_MARKETNAME"
+  else
+    set_kv_file "$IDENTITY_FILE" "DEVICE_NAME" "$PROFILE_MARKETNAME"
+    set_kv_file "$IDENTITY_FILE" "BLUETOOTH_NAME" "$PROFILE_MARKETNAME"
+  fi
+
+  if [ "$SPOOF_ENABLED" = "1" ]; then
+    load_identity
+    apply_late_props
+    apply_settings_identity
+  fi
+  update_module_prop_status
+  log_msg "Profile switched & live-applied to $_new_pid ($PROFILE_LABEL)."
+  echo "Profile set & applied: $PROFILE_LABEL ($PROFILE_MODEL)"
+}
+
+cmd_gen_id() {
+  _what="$1"
+  load_config
+  load_profile "$PROFILE"
+  case "$_what" in
+    serial)
+      _v="$(gen_serial_for_style "$PROFILE_SERIAL_STYLE")"
+      set_kv_file "$IDENTITY_FILE" "SERIAL" "$_v"
+      echo "$_v"
+      ;;
+    android_id)
+      _v="$(rand_hex 16)"
+      set_kv_file "$IDENTITY_FILE" "ANDROID_ID" "$_v"
+      echo "$_v"
+      ;;
+    hostname)
+      _v="$(gen_hostname_for_prefix "$PROFILE_HOSTNAME_PREFIX")"
+      set_kv_file "$IDENTITY_FILE" "HOSTNAME" "$_v"
+      echo "$_v"
+      ;;
+    mac)
+      _v="$(gen_mac_for_oui "$PROFILE_MAC_OUI")"
+      set_kv_file "$IDENTITY_FILE" "WIFI_MAC" "$_v"
+      echo "$_v"
+      ;;
+    all)
+      _ser="$(gen_serial_for_style "$PROFILE_SERIAL_STYLE")"
+      _aid="$(rand_hex 16)"
+      _host="$(gen_hostname_for_prefix "$PROFILE_HOSTNAME_PREFIX")"
+      _mac="$(gen_mac_for_oui "$PROFILE_MAC_OUI")"
+      set_kv_file "$IDENTITY_FILE" "SERIAL" "$_ser"
+      set_kv_file "$IDENTITY_FILE" "ANDROID_ID" "$_aid"
+      set_kv_file "$IDENTITY_FILE" "HOSTNAME" "$_host"
+      set_kv_file "$IDENTITY_FILE" "WIFI_MAC" "$_mac"
+      set_kv_file "$IDENTITY_FILE" "DEVICE_NAME" "$PROFILE_MARKETNAME"
+      set_kv_file "$IDENTITY_FILE" "BLUETOOTH_NAME" "$PROFILE_MARKETNAME"
+      log_msg "Regenerated all random identifiers for $PROFILE."
+      echo "SERIAL=$_ser ANDROID_ID=$_aid HOSTNAME=$_host WIFI_MAC=$_mac"
+      ;;
+    *)
+      echo "Unknown id type: $_what"
+      return 1
+      ;;
+  esac
+}
+
+cmd_randomize_all() {
+  _switch_flag="$1"
+  load_config
+
+  if [ "$_switch_flag" = "--switch-profile" ]; then
+    _candidates=""
+    _count=0
+    for _pf in "$PROFILES_DIR"/*.conf; do
+      [ -f "$_pf" ] || continue
+      _bn="${_pf##*/}"
+      _id="${_bn%.conf}"
+      [ "$_id" = "custom" ] && continue
+      [ "$_id" = "$PROFILE" ] && continue
+      _count=$(( _count + 1 ))
+      _candidates="${_candidates}${_id}
+"
+    done
+    if [ "$_count" -gt 0 ]; then
+      _rnum="$(dd if=/dev/urandom bs=2 count=1 2>/dev/null | od -An -tu2 | tr -d ' \t\r\n')"
+      [ -n "$_rnum" ] || _rnum=1
+      _pick=$(( (_rnum % _count) + 1 ))
+      _next="$(printf '%s' "$_candidates" | sed -n "${_pick}p")"
+      if [ -n "$_next" ]; then
+        set_kv_file "$CONFIG_FILE" "PROFILE" "$_next"
+        PROFILE="$_next"
+      fi
+    fi
+  fi
+
+  load_profile "$PROFILE"
+  _ser="$(gen_serial_for_style "$PROFILE_SERIAL_STYLE")"
+  _aid="$(rand_hex 16)"
+  _host="$(gen_hostname_for_prefix "$PROFILE_HOSTNAME_PREFIX")"
+  _mac="$(gen_mac_for_oui "$PROFILE_MAC_OUI")"
+
+  set_kv_file "$IDENTITY_FILE" "SERIAL" "$_ser"
+  set_kv_file "$IDENTITY_FILE" "ANDROID_ID" "$_aid"
+  set_kv_file "$IDENTITY_FILE" "HOSTNAME" "$_host"
+  set_kv_file "$IDENTITY_FILE" "WIFI_MAC" "$_mac"
+  set_kv_file "$IDENTITY_FILE" "DEVICE_NAME" "$PROFILE_MARKETNAME"
+  set_kv_file "$IDENTITY_FILE" "BLUETOOTH_NAME" "$PROFILE_MARKETNAME"
+
+  echo "1" > "$SSAID_PENDING_FILE"
+
+  load_identity
+  apply_late_props
+  apply_buildprop_cloak
+  apply_settings_identity
+  apply_cpuinfo_cloak
+  apply_soc0_cloak
+  apply_wifi_mac
+  update_module_prop_status
+
+  log_msg "Full randomize complete: $PROFILE_LABEL ($PROFILE_MODEL) | serial=$_ser | aid=$_aid"
+  echo "Profile    : $PROFILE_LABEL ($PROFILE_MODEL)"
+  echo "Fingerprint: $PROFILE_FINGERPRINT"
+  echo "Serial     : $_ser"
+  echo "Android ID : $_aid"
+  echo "Hostname   : $_host"
+  echo "Wi-Fi MAC  : $_mac"
+  echo "Per-App ID : Queued for rotation on reboot"
+}
+
+cmd_apply_live() {
+  load_config
+  load_profile "$PROFILE"
+  load_identity
+  if [ "$SPOOF_ENABLED" = "1" ]; then
+    apply_late_props
+    apply_buildprop_cloak
+    apply_settings_identity
+    apply_cpuinfo_cloak
+    apply_soc0_cloak
+    apply_wifi_mac
+  else
+    umount /proc/cpuinfo >/dev/null 2>&1
+    umount /system/build.prop >/dev/null 2>&1
+    for _f in machine family serial_number; do
+      umount "/sys/devices/soc0/$_f" >/dev/null 2>&1
+    done
+  fi
+  update_module_prop_status
+  log_msg "Live apply executed (enabled=$SPOOF_ENABLED, profile=$PROFILE)."
+  echo "OK"
+}
+
+cmd_save_kv_b64() {
+  _target="$1"
+  _b64="$2"
+  case "$_target" in
+    config)   _file="$CONFIG_FILE" ;;
+    identity) _file="$IDENTITY_FILE" ;;
+    custom)   _file="$CUSTOM_FILE" ;;
+    *) echo "Invalid target: $_target"; return 1 ;;
+  esac
+
+  _decoded="$(printf '%s' "$_b64" | base64 -d 2>/dev/null)"
+  if [ -z "$_decoded" ]; then
+    echo "Failed to decode payload"
+    return 1
+  fi
+
+  printf '%s\n' "$_decoded" | while IFS='=' read -r _k _v; do
+    [ -z "$_k" ] && continue
+    case "$_k" in
+      *[!A-Z0-9_]*) continue ;;
+    esac
+    set_kv_file "$_file" "$_k" "$_v"
+  done
+
+  if [ "$_target" = "config" ] || [ "$_target" = "custom" ]; then
+    update_module_prop_status
+  fi
+  log_msg "Saved $_target configuration via WebUI."
+  echo "OK"
+}
+
+cmd_restore_original() {
+  set_kv_file "$CONFIG_FILE" "SPOOF_ENABLED" "0"
+  rm -rf "$MODDIR/system" 2>/dev/null
+  rm -f "$SSAID_PENDING_FILE" 2>/dev/null
+  umount /proc/cpuinfo >/dev/null 2>&1
+  umount /system/build.prop >/dev/null 2>&1
+  for _f in machine family serial_number; do
+    umount "/sys/devices/soc0/$_f" >/dev/null 2>&1
+  done
+
+  if [ -f "$BACKUP_DIR/orig_android_id" ]; then
+    _aid="$(cat "$BACKUP_DIR/orig_android_id" 2>/dev/null)"
+    [ -n "$_aid" ] && settings put secure android_id "$_aid" >/dev/null 2>&1
+  fi
+  if [ -f "$BACKUP_DIR/orig_device_name" ]; then
+    _dn="$(cat "$BACKUP_DIR/orig_device_name" 2>/dev/null)"
+    [ -n "$_dn" ] && settings put global device_name "$_dn" >/dev/null 2>&1
+  fi
+  if [ -f "$BACKUP_DIR/orig_bluetooth_name" ]; then
+    _bt="$(cat "$BACKUP_DIR/orig_bluetooth_name" 2>/dev/null)"
+    [ -n "$_bt" ] && settings put secure bluetooth_name "$_bt" >/dev/null 2>&1
+  fi
+  if [ -f "$BACKUP_DIR/settings_ssaid.xml.orig" ] && [ -f "$SSAID_SYS_FILE" ]; then
+    cp -f "$BACKUP_DIR/settings_ssaid.xml.orig" "$SSAID_SYS_FILE" 2>/dev/null
+    chown system:system "$SSAID_SYS_FILE" 2>/dev/null
+    chmod 0600 "$SSAID_SYS_FILE" 2>/dev/null
+    chcon u:object_r:system_data_file:s0 "$SSAID_SYS_FILE" 2>/dev/null
+  fi
+
+  update_module_prop_status
+  log_msg "Restored original device identity and paused spoofing. Reboot to complete."
+  echo "Original identity restored. Reboot to complete."
+}
+
+# ----------------------------------------------------------------------------
+# Fast Single-Pass JSON State Export for WebUI & CLI Inspector
+# ----------------------------------------------------------------------------
+kv_stream_to_json_obj() {
+  awk '
+    function jesc(s) {
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      gsub(/\t/, "\\t", s)
+      gsub(/\r/, "", s)
+      return s
+    }
+    BEGIN { printf "{"; first = 1 }
+    /^[[:space:]]*$/ { next }
+    {
+      is_num = 0
+      line = $0
+      if (substr(line, 1, 5) == "#NUM:") {
+        is_num = 1
+        line = substr(line, 6)
+      }
+      idx = index(line, "=")
+      if (idx == 0) next
+      k = substr(line, 1, idx - 1)
+      v = substr(line, idx + 1)
+      if (!first) printf ","
+      first = 0
+      if (is_num) {
+        if (v !~ /^-?[0-9]+$/) v = "0"
+        printf "\"%s\":%s", jesc(k), v
+      } else {
+        printf "\"%s\":\"%s\"", jesc(k), jesc(v)
+      }
+    }
+    END { printf "}" }
+  '
+}
+
+emit_all_profiles_json() {
+  _pfiles=""
+  for _pid in s24_ultra pixel_9_pro xiaomi_14_ultra xiaomi_15t oneplus_12 rog_phone_8_pro xperia_1_vi custom; do
+    _pf="$(resolve_profile_file "$_pid")"
+    [ -f "$_pf" ] && _pfiles="$_pfiles $_pf"
+  done
+  # shellcheck disable=SC2086
+  awk '
+    function jesc(s) {
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      gsub(/\t/, "\\t", s)
+      gsub(/\r/, "", s)
+      return s
+    }
+    BEGIN {
+      map["PROFILE_ID"] = "id"
+      map["PROFILE_LABEL"] = "label"
+      map["PROFILE_TAG"] = "tag"
+      map["PROFILE_BRAND"] = "brand"
+      map["PROFILE_MANUFACTURER"] = "manufacturer"
+      map["PROFILE_MODEL"] = "model"
+      map["PROFILE_DEVICE"] = "device"
+      map["PROFILE_NAME"] = "name"
+      map["PROFILE_MARKETNAME"] = "marketname"
+      map["PROFILE_CERT"] = "cert"
+      map["PROFILE_FINGERPRINT"] = "fingerprint"
+      map["PROFILE_BUILD_ID"] = "build_id"
+      map["PROFILE_DISPLAY_ID"] = "display_id"
+      map["PROFILE_DESCRIPTION"] = "description"
+      map["PROFILE_INCREMENTAL"] = "incremental"
+      map["PROFILE_RELEASE"] = "release"
+      map["PROFILE_SDK"] = "sdk"
+      map["PROFILE_SECURITY_PATCH"] = "security_patch"
+      map["PROFILE_FIRST_API"] = "first_api"
+      map["PROFILE_BUILD_DATE"] = "build_date"
+      map["PROFILE_BUILD_DATE_UTC"] = "build_date_utc"
+      map["PROFILE_BUILD_USER"] = "build_user"
+      map["PROFILE_BUILD_HOST"] = "build_host"
+      map["PROFILE_BUILD_FLAVOR"] = "build_flavor"
+      map["PROFILE_BOOTLOADER"] = "bootloader"
+      map["PROFILE_SOC_MANUFACTURER"] = "soc_manufacturer"
+      map["PROFILE_SOC_MODEL"] = "soc_model"
+      map["PROFILE_BOARD"] = "board"
+      map["PROFILE_HARDWARE"] = "hardware"
+      map["PROFILE_CPU_HARDWARE"] = "cpu_hardware"
+      map["PROFILE_SOC0_MACHINE"] = "soc0_machine"
+      map["PROFILE_SOC0_FAMILY"] = "soc0_family"
+      map["PROFILE_SERIAL_STYLE"] = "serial_style"
+      map["PROFILE_MAC_OUI"] = "mac_oui"
+      map["PROFILE_HOSTNAME_PREFIX"] = "hostname_prefix"
+      printf "["
+      fcount = 0
+      opened = 0
+    }
+    FNR == 1 {
+      if (opened) printf "}"
+      if (fcount > 0) printf ","
+      printf "{"
+      fcount++
+      opened = 1
+      kfirst = 1
+    }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+      idx = index($0, "=")
+      if (idx == 0) next
+      k = substr($0, 1, idx - 1)
+      v = substr($0, idx + 1)
+      if (k in map) {
+        if (!kfirst) printf ","
+        kfirst = 0
+        printf "\"%s\":\"%s\"", map[k], jesc(v)
+      }
+    }
+    END {
+      if (opened) printf "}"
+      printf "]"
+    }
+  ' $_pfiles
+}
+
+cmd_dump_json() {
+  [ -f "$CONFIG_FILE" ] || cmd_init_config
+  load_config
+  load_identity
+
+  _ssaid_pending=0
+  [ -f "$SSAID_PENDING_FILE" ] && _ssaid_pending=1
+
+  _abx=0
+  command -v abx2xml >/dev/null 2>&1 && command -v xml2abx >/dev/null 2>&1 && _abx=1
+
+  _fails="$(cat "$BOOT_FAIL_FILE" 2>/dev/null | tr -dc '0-9')"
+  [ -n "$_fails" ] || _fails=0
+
+  _live_model="$(getprop ro.product.model 2>/dev/null)"
+  _live_brand="$(getprop ro.product.brand 2>/dev/null)"
+  _live_manuf="$(getprop ro.product.manufacturer 2>/dev/null)"
+  _live_device="$(getprop ro.product.device 2>/dev/null)"
+  _live_vmodel="$(getprop ro.product.vendor.model 2>/dev/null)"
+  _live_attest="$(getprop ro.product.model_for_attestation 2>/dev/null)"
+  _live_fp="$(getprop ro.build.fingerprint 2>/dev/null)"
+  _live_serial="$(getprop ro.serialno 2>/dev/null)"
+  _live_soc="$(getprop ro.soc.model 2>/dev/null)"
+  _live_vb="$(getprop ro.boot.verifiedbootstate 2>/dev/null)"
+  _live_locked="$(getprop ro.boot.flash.locked 2>/dev/null)"
+  _live_host="$(getprop net.hostname 2>/dev/null)"
+  _live_secpatch="$(getprop ro.build.version.security_patch 2>/dev/null)"
+  _live_aid="$(settings get secure android_id 2>/dev/null | tr -d '\r\n')"
+  _live_dname="$(settings get global device_name 2>/dev/null | tr -d '\r\n')"
+  _live_bt="$(settings get secure bluetooth_name 2>/dev/null | tr -d '\r\n')"
+  _live_mac="$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d '\r\n')"
+  _live_cpu_hw="$(awk -F': ' '/^Hardware/{print $2; exit}' /proc/cpuinfo 2>/dev/null)"
+  _live_cpu_ser="$(awk -F': ' '/^Serial/{print $2; exit}' /proc/cpuinfo 2>/dev/null)"
+  _live_carrier="$(getprop gsm.operator.alpha 2>/dev/null)"
+
+  _orig_brand="$(get_kv_from_file "$BACKUP_DIR/orig_props.conf" ORIG_BRAND 2>/dev/null)"
+  _orig_model="$(get_kv_from_file "$BACKUP_DIR/orig_props.conf" ORIG_MODEL 2>/dev/null)"
+  _orig_fp="$(get_kv_from_file "$BACKUP_DIR/orig_props.conf" ORIG_FINGERPRINT 2>/dev/null)"
+  _orig_ser="$(get_kv_from_file "$BACKUP_DIR/orig_props.conf" ORIG_SERIAL 2>/dev/null)"
+  _orig_aid="$(cat "$BACKUP_DIR/orig_android_id" 2>/dev/null | tr -d '\r\n')"
+
+  _zygisk_so=0
+  [ -f "$MODDIR/zygisk/arm64-v8a.so" ] && _zygisk_so=1
+  _zygisk_mgr=0
+  if [ -d /data/adb/modules/zygisksu ] || [ -d /data/adb/modules/rezygisk ] || [ -d /data/adb/modules/neozygisk ]; then
+    _zygisk_mgr=1
+  fi
+
+  printf '{"config":'
+  kv_stream_to_json_obj << EOF
+CONFIG_VERSION=$CONFIG_VERSION
+SPOOF_ENABLED=$SPOOF_ENABLED
+PROFILE=$PROFILE
+BOOT_MODE=$BOOT_MODE
+ZYGISK_ENABLED=$ZYGISK_ENABLED
+ZYGISK_SPOOF_HW=$ZYGISK_SPOOF_HW
+ZYGISK_SKIP_GMS=$ZYGISK_SKIP_GMS
+SPOOF_PROPS=$SPOOF_PROPS
+SPOOF_BUILDPROP_CLOAK=$SPOOF_BUILDPROP_CLOAK
+SPOOF_STEALTH=$SPOOF_STEALTH
+SPOOF_SOC_PROPS=$SPOOF_SOC_PROPS
+SPOOF_BOARD_LATE=$SPOOF_BOARD_LATE
+SPOOF_SETTINGS_ID=$SPOOF_SETTINGS_ID
+SPOOF_CPUINFO=$SPOOF_CPUINFO
+SPOOF_SOC0=$SPOOF_SOC0
+SPOOF_MAC=$SPOOF_MAC
+SPOOF_CARRIER=$SPOOF_CARRIER
+CARRIER_ALPHA=$CARRIER_ALPHA
+CARRIER_NUMERIC=$CARRIER_NUMERIC
+CARRIER_ISO=$CARRIER_ISO
+CARRIER_TIMEZONE=$CARRIER_TIMEZONE
+SPOOF_FIRST_API=$SPOOF_FIRST_API
+SPOOF_OS_VERSION=$SPOOF_OS_VERSION
+SPOOF_OEM_CLEAN=$SPOOF_OEM_CLEAN
+SPOOF_SECURE_PROPS=$SPOOF_SECURE_PROPS
+EOF
+
+  printf ',"identity":'
+  kv_stream_to_json_obj << EOF
+SERIAL=$SERIAL
+ANDROID_ID=$ANDROID_ID
+HOSTNAME=$HOSTNAME
+WIFI_MAC=$WIFI_MAC
+DEVICE_NAME=$DEVICE_NAME
+BLUETOOTH_NAME=$BLUETOOTH_NAME
+#NUM:ssaid_pending=$_ssaid_pending
+EOF
+
+  printf ',"live":'
+  kv_stream_to_json_obj << EOF
+model=$_live_model
+brand=$_live_brand
+manufacturer=$_live_manuf
+device=$_live_device
+vendor_model=$_live_vmodel
+attest_model=$_live_attest
+fingerprint=$_live_fp
+serial=$_live_serial
+soc=$_live_soc
+verifiedboot=$_live_vb
+flash_locked=$_live_locked
+hostname=$_live_host
+security_patch=$_live_secpatch
+android_id=$_live_aid
+device_name=$_live_dname
+bluetooth_name=$_live_bt
+wlan0_mac=$_live_mac
+cpu_hardware=$_live_cpu_hw
+cpu_serial=$_live_cpu_ser
+carrier=$_live_carrier
+#NUM:boot_fail_count=$_fails
+resetprop=${RESETPROP:-missing}
+#NUM:abx_supported=$_abx
+#NUM:zygisk_so=$_zygisk_so
+#NUM:zygisk_mgr=$_zygisk_mgr
+EOF
+
+  printf ',"original":'
+  kv_stream_to_json_obj << EOF
+brand=$_orig_brand
+model=$_orig_model
+fingerprint=$_orig_fp
+serial=$_orig_ser
+android_id=$_orig_aid
+EOF
+
+  printf ',"profiles":'
+  emit_all_profiles_json
+  printf '}\n'
+}
+
+cmd_status_text() {
+  load_config
+  load_profile "$PROFILE"
+  load_identity
+  echo "=== Device Cloak KSU v1.1.0 Status ==="
+  echo "Enabled         : $SPOOF_ENABLED"
+  echo "Boot Mode       : $BOOT_MODE"
+  echo "Active Profile  : $PROFILE ($PROFILE_LABEL)"
+  echo "Resetprop Bin   : ${RESETPROP:-NOT FOUND}"
+  echo "Live Model      : $(getprop ro.product.model)"
+  echo "Live Device     : $(getprop ro.product.device)"
+  echo "Live Vendor Mod : $(getprop ro.product.vendor.model)"
+  echo "Live Attest Mod : $(getprop ro.product.model_for_attestation)"
+  echo "Live Brand      : $(getprop ro.product.brand)"
+  echo "Live Fingerprint: $(getprop ro.build.fingerprint)"
+  echo "Live Serial     : $(getprop ro.serialno)"
+  echo "Live SoC        : $(getprop ro.soc.model)"
+  echo "Verified Boot   : $(getprop ro.boot.verifiedbootstate) / locked=$(getprop ro.boot.flash.locked)"
+  echo "Android ID      : $(settings get secure android_id 2>/dev/null)"
+  echo "Hostname        : $(getprop net.hostname)"
+  echo "CPUInfo HW      : $(awk -F': ' '/^Hardware/{print $2; exit}' /proc/cpuinfo 2>/dev/null)"
+  echo "SSAID Pending   : $( [ -f "$SSAID_PENDING_FILE" ] && echo yes || echo no )"
+}
+
+# ----------------------------------------------------------------------------
+# CLI Dispatcher
+# ----------------------------------------------------------------------------
+case "$1" in
+  backup-original)  cmd_backup_original ;;
+  init-config)      cmd_init_config ;;
+  get-config)       get_kv_from_file "$CONFIG_FILE" "$2" ;;
+  set-config)       set_kv_file "$CONFIG_FILE" "$2" "$3" ;;
+  set-identity)     set_kv_file "$IDENTITY_FILE" "$2" "$3" ;;
+  set-profile)      cmd_set_profile "$2" "$3" ;;
+  gen-id)           cmd_gen_id "$2" ;;
+  randomize-all)    cmd_randomize_all "$2" ;;
+  queue-ssaid)      mkdir -p "$CONFIG_DIR" && echo "1" > "$SSAID_PENDING_FILE" && log_msg "Per-app SSAID rotation queued for next reboot." && echo "OK" ;;
+  cancel-ssaid)     rm -f "$SSAID_PENDING_FILE" && echo "OK" ;;
+  boot-early)       cmd_boot_early ;;
+  boot-late)        cmd_boot_late ;;
+  apply-live)       cmd_apply_live ;;
+  save-kv-b64)      cmd_save_kv_b64 "$2" "$3" ;;
+  restore-original) cmd_restore_original ;;
+  dump-json)        cmd_dump_json ;;
+  status)           cmd_status_text ;;
+  get-logs)         [ -f "$LOG_FILE" ] && tail -n 120 "$LOG_FILE" || echo "(Chưa có nhật ký)" ;;
+  clear-logs)       : > "$LOG_FILE" && echo "OK" ;;
+  reboot)           log_msg "Reboot requested via WebUI."; sync; svc power reboot 2>/dev/null || reboot ;;
+  *)
+    echo "Usage: cloakctl {status|dump-json|set-profile <id> [--regen-ids]|gen-id <serial|android_id|hostname|mac|all>|randomize-all [--switch-profile]|queue-ssaid|apply-live|restore-original|get-logs|reboot}"
+    exit 1
+    ;;
+esac
